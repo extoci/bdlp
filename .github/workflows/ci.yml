@@ -26,7 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64, os: ubuntu-24.04 }
+          # The oldest one there is: a program built here also runs on anything newer.
+          - { name: linux-x64, os: ubuntu-22.04 }
           - { name: macos-arm64, os: macos-15 }
           - { name: windows-x64, os: windows-2025 }
     defaults:
@@ -38,6 +39,14 @@ jobs:
         with:
           bun-version: 1.5.0
 
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/llvm.asc
+          echo "deb https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq
+          sudo apt-get install -yqq clang-20 lld-20
+          echo "BLOOD_CC=/usr/bin/clang-20" >> "$GITHUB_ENV"
       - name: Install Blood
         if: runner.os != 'Windows'
         run: |
