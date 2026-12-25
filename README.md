@@ -29,7 +29,7 @@ anywhere on your `PATH`.
 - Linux (x86-64) and macOS (Apple Silicon): `chmod +x bdlp`. On macOS, also
   `xattr -d com.apple.quarantine bdlp`, as the program isn't signed by a registered developer.
 - Windows (x86-64) is new, and Blood's own support for it is experimental. bdlp can't read browser logins
-  there yet; use `--cookies FILE`.
+  there yet; use `--cookies FILE`. `--xattrs` does nothing there.
 
 ## What you need
 
