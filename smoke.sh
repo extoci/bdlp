@@ -38,7 +38,7 @@ server=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f port ] || sleep 1; done
 printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\ta\tb\n' > cookies.txt
 "$bdlp" --version
-"$bdlp" --ignore-config -v --cookies cookies.txt -o 'new folder/é & 100%% %(title)s.%(ext)s' \
+"$bdlp" --ignore-config -v --retries 1 --cookies cookies.txt -o 'new folder/é & 100%% %(title)s.%(ext)s' \
     --exec 'echo ran {}' "http://127.0.0.1:$(cat port)/clip.mp4" > out
 cat out
 file=$(ls "new folder")

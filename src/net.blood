@@ -512,6 +512,7 @@ pub fn Net.download(n: Net, jobs: Vec<Job>, headers: [str], label: str) needs { 
         if left.len() < todo.len() { round = std.num.min(round, 1) }
         todo = left
         if last_error == "" { last_error = "curl reported nothing" }
+        if todo.len() > 0 { n.debug("$label: $last_error; trying again ($round)") }
     }
     let ms = std.num.max((std.sys.Clock.now() - start) / 1_000_000, 1)
     if n.show.on && (n.show.template != "" || n.show.newline) { n.progress(Standing { label: label.clone(), now: done_bytes, total: done_bytes, rate: done_bytes.saturating_sub(first_bytes) * 1000 / ms, secs: ms / 1000, piece: jobs.len(), pieces: jobs.len(), state: "finished" }) }
