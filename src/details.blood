@@ -1,0 +1,562 @@
+/// Everything about a YouTube video that isn't a format: names, dates, counts, chapters, subtitles.
+namespace bdlp
+
+pub fn put_num(mut i: Info, key: str, n: Option<u64>) { if n is .Some(x) { i.put(key, vint(x)) } }
+pub fn put_time(mut i: Info, key: str, n: Option<i64>) { if n is .Some(x) { i.put(key, vsigned(x)) } }
+
+/// The kinds of the badges in a list: `private`, `unlisted`, `public`, `members`, `premium`,
+/// `live` and `verified`.
+pub fn badges(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(b) = list.at_view(i) else { continue }
+        for b in all_at(b, "*") {
+            let kind = match jstr(b, "icon.iconType") {
+                "PRIVACY_UNLISTED" => "unlisted", "PRIVACY_PRIVATE" => "private", "PRIVACY_PUBLIC" => "public"
+                "CHECK_CIRCLE_THICK" | "OFFICIAL_ARTIST_BADGE" | "CHECK" => "verified", _ => ""
+            }
+            if kind == "" {
+                kind = match jstr(b, "style") {
+                    "BADGE_STYLE_TYPE_MEMBERS_ONLY" => "members", "BADGE_STYLE_TYPE_PREMIUM" => "premium", "BADGE_STYLE_TYPE_LIVE_NOW" => "live"
+                    "BADGE_STYLE_TYPE_VERIFIED" | "BADGE_STYLE_TYPE_VERIFIED_ARTIST" => "verified", _ => ""
+                }
+            }
+            if kind == "" {
+                let label = std.text.ascii_lower_str(str_at(b, "label accessibilityData.label tooltip iconTooltip"))
+                for p in [("unlisted", "unlisted"), ("private", "private"), ("members only", "members"), ("live", "live"), ("premium", "premium"), ("verified", "verified"), ("official artist channel", "verified")] {
+                    if label.contains(p.0) { kind = p.1; break }
+                }
+            }
+            if kind != "" { out.push(kind.clone()) }
+        }
+    }
+    out
+}
+
+/// The pictures under `v`, smallest first as YouTube lists them.
+pub fn pictures(v: std.json.Value, path: str) -> Vec<Info> {
+    let out: Vec<Info> = []
+    for t in all_at(v, path) {
+        let u = jstr(t, "url")
+        if u == "" { continue }
+        if u.starts_with("//") { u = "https:$u" }
+        if u.contains("maxresdefault") { u = u.split("?")[0].clone() }
+        let i = Info.new()
+        i.put("url", vstr(u))
+        i.count("height", jnum(t, "height"))
+        i.count("width", jnum(t, "width"))
+        out.push(i)
+    }
+    out
+}
+
+/// `@handle` in a channel link, or `""`.
+pub fn handle_of(url: str) -> str { rx_first("^(?:https?://(?:www\\.)?youtube\\.com)?/(@[^/?#]+)", unpercent(url)) }
+pub fn channel_id(s: str) -> str { if rx_first("^(UC[A-Za-z0-9_-]{22})$", s) != "" { s.clone() } else { "" } }
+
+/// Keeps chapters that are in order and inside the video.
+priv fn in_order(cs: Vec<(Option<f64>, str)>, duration: f64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let last: f64 = 0.0
+    for c in cs {
+        let .Some(at) = c.0 else { continue }
+        if at < last || at > duration { continue }
+        last = at
+        let i = Info.new()
+        i.put("start_time", vnum(at))
+        i.text("title", c.1)
+        out.push(i.value())
+    }
+    out
+}
+
+pub fn chapters_in(data: std.json.Value, about: str, duration: f64) -> Vec<std.json.Value> {
+    if duration <= 0.0 { return [] }
+    let bar: Vec<(Option<f64>, str)> = []
+    for c in all_at(data, "playerOverlays.playerOverlayRenderer.decoratedPlayerBarRenderer.decoratedPlayerBarRenderer.playerBar.chapteredPlayerBarRenderer.chapters.*.chapterRenderer") {
+        bar.push((.Some(jnum(c, "timeRangeStartMillis").to_f64() / 1000.0), words_at(c, "title")))
+    }
+    let got = in_order(bar, duration)
+    if got.len() > 0 { return got }
+    for list in all_at(data, "engagementPanels.*.engagementPanelSectionListRenderer.content.macroMarkersListRenderer.contents") {
+        let cs: Vec<(Option<f64>, str)> = []
+        for c in all_at(list, "*.macroMarkersListItemRenderer") { cs.push((duration_text(words_at(c, "timeDescription")), words_at(c, "title"))) }
+        let got = in_order(cs, duration)
+        if got.len() > 0 { return got }
+    }
+    // The uploader's own list in the description: `0:00 Intro`, or `Intro 0:00`.
+    for p in ["^\\s*((?:[0-9]+:)?[0-9]{1,2}:[0-9]{2})\\b\\W*\\s(.+?)\\s*$", "^\\s*(.+?)\\b\\W*\\s((?:[0-9]+:)?[0-9]{1,2}:[0-9]{2})\\s*$"] {
+        let m = rx(p) catch { Oops { .. } => continue }
+        let cs: Vec<(Option<f64>, str)> = []
+        for l in std.text.lines(about) {
+            let .Some(c) = m.captures(l) else { continue }
+            let a = rx_group(c, l, 1)
+            let b = rx_group(c, l, 2)
+            if p.starts_with("^\\s*((") { cs.push((duration_text(a), b)) } else { cs.push((duration_text(b), a)) }
+        }
+        cs.sort_by_key({ c => ((c.0 ?? 0.0) * 1000.0).to_u64() })
+        let got = in_order(cs, duration)
+        if got.len() > 0 { return got }
+    }
+    []
+}
+
+/// Song details in the descriptions YouTube writes for uploads from record labels.
+priv fn song(mut i: Info, about: str) {
+    if !about.trim().ends_with("\nAuto-generated by YouTube.") { return }
+    let ls = std.text.lines(about)
+    let k: u64 = 0
+    while k < ls.len() && !ls[k].contains(" · ") { k = k + 1 }
+    if k >= ls.len() { return }
+    let names = ls[k].split(" · ")
+    let title = names[0].trim()
+    let by: Vec<str> = []
+    for n in 1..names.len() { by.push(names[n].trim()) }
+    k = k + 1
+    while k < ls.len() && ls[k].trim() == "" { k = k + 1 }
+    if k >= ls.len() { return }
+    let album = ls[k].trim()
+    let year = ""
+    let date = ""
+    for n in k + 1..ls.len() {
+        let l = ls[n].trim()
+        if year == "" && l.starts_with("℗") { year = rx_first("^℗\\s*([0-9]{4})", l) }
+        if date == "" { date = rx_first("^Released on\\s*:\\s*([0-9]{4}-[0-9]{2}-[0-9]{2})", l).replace("-", "") }
+        let one = rx_first("^Artist\\s*:\\s*(.+)$", l)
+        if one != "" { by = [one] }
+    }
+    if year == "" && date != "" { year = cut(date, 0, 4) }
+    i.text("album", album)
+    i.put("artists", vstrs(by))
+    i.text("track", title)
+    i.text("release_date", date)
+    if digits(year) is .Some(y) { i.put("release_year", vint(y)) }
+}
+
+/// The subtitle files YouTube makes of one track, one per type.
+priv fn track_files(base: str, name: str, more: Vec<(str, str)>) -> std.json.Value {
+    let u = with_param(resolve("https://www.youtube.com", base), "xosf", "")
+    for p in more { u = with_param(u, p.0, p.1) }
+    let out: Vec<std.json.Value> = []
+    for ext in ["json3", "srv1", "srv2", "srv3", "ttml", "srt", "vtt"] {
+        let i = Info.new()
+        i.put("ext", vstr(ext))
+        i.put("url", vstr(with_param(u, "fmt", ext)))
+        i.text("name", name)
+        out.push(i.value())
+    }
+    vlist(out)
+}
+
+/// The name a track goes by: `en`, `en-GB`, `a-en` for automatic ones.
+priv fn track_code(tr: std.json.Value) -> str {
+    let code = jstr(tr, "vssId")
+    if code.starts_with(".") { code = cut(code, 1, code.len()) }
+    code = code.replace(".", "-")
+    if code == "" { jstr(tr, "languageCode") } else { code }
+}
+priv fn add_files(mut to: Info, code: str, more: std.json.Value) {
+    let all: Vec<std.json.Value> = if to.get(code) is .Some(old) { all_at(old, "*") } else { [] }
+    all.append_move(all_at(more, "*"))
+    to.put(code, vlist(all))
+}
+
+/// Subtitles, automatic captions, and the language people speak in the video.
+priv fn Tube.captions(t: Tube, s: Seen, mut auto: Info) -> (Info, str) needs { std.sys.Host } {
+    let subs = Info.new()
+    let spoken = ""
+    let into: Vec<(str, str)> = []
+    for a in s.answers {
+        for l in all_at(a.v, "captions.playerCaptionsTracklistRenderer.translationLanguages.*") {
+            let code = jstr(l, "languageCode")
+            if code != "" && !into.any({ x => x.0 == code }) { into.push((code, words_at(l, "languageName"))) }
+        }
+    }
+    let every_one = !t.has_arg("skip", "translated_subs") && (t.opts.has("auto_subs") || t.opts.has("list_subs"))
+    // Languages still missing, so that several clients don't give the same thing twice.
+    let lack: Vec<str> = []
+    for a in s.answers {
+        if a.client == "" { continue }
+        for tr in all_at(a.v, "captions.playerCaptionsTracklistRenderer.captionTracks.*") {
+            let code = track_code(tr)
+            let k = if jstr(tr, "kind") == "asr" { "a ${if code.starts_with("a-") { cut(code, 2, code.len()) } else { code }}" } else { "s $code" }
+            if !lack.contains(k) { lack.push(k) }
+        }
+    }
+    for a in s.answers {
+        if a.client == "" { continue }
+        if lack.len() == 0 { break }
+        let .Some(c) = client(a.client) else { continue }
+        let pot = t.token(c, "subs")
+        for tr in all_at(a.v, "captions.playerCaptionsTracklistRenderer.captionTracks.*") {
+            let base = jstr(tr, "baseUrl")
+            if base == "" { continue }
+            let exp = param(base, "exp")
+            let more: Vec<(str, str)> = if pot != "" { [("pot", pot.clone()), ("potc", "1"), ("c", c.who.str("clientName"))] } else { [] }
+            if pot == "" && (exp.contains("xpe") || exp.contains("xpv")) {
+                let msg = "the client ${a.client} needs a token for subtitles (--extractor-args \"youtube:po_token=${a.client}.subs+TOKEN\"); skipping its subtitles"
+                if t.opts.has("subs") || t.opts.has("auto_subs") || t.opts.has("list_subs") { t.net.warn(msg) } else { t.net.debug(msg) }
+                break
+            }
+            let code = track_code(tr)
+            let name = words_at(tr, "name")
+            let by_hand = jstr(tr, "kind") != "asr"
+            let can = (jat(tr, "isTranslatable") ?? std.json.Value.Null).as_bool() ?? false
+            if by_hand {
+                if code == "" { continue }
+                { add_files(mut subs, code, track_files(base, name, more)) }
+                if !can { continue }
+            }
+            let lang = param(base, "lang")
+            for x in into {
+                let to = x.0.clone()
+                let label = x.1.clone()
+                if by_hand && x.0 != "und" {
+                    if !every_one { continue }
+                    to = "$to-$code"
+                    if name != "" { label = "$label from $name" }
+                }
+                if code == "a-${x.0}" {
+                    if spoken == "" { spoken = x.0.clone() }
+                    add_files(mut auto, "$to-orig", track_files(base, "$label (Original)", more))
+                }
+                let how = more.clone()
+                if lang != x.0 { how.push(("tlang", to.clone())) }
+                add_files(mut auto, to, track_files(base, label, how))
+            }
+            if by_hand { continue }
+            let plain = if code.starts_with("a-") { cut(code, 2, code.len()) } else { code.clone() }
+            if plain == "" || auto.has(plain) { continue }
+            if name.ends_with(" (auto-generated)") { name = cut(name, 0, name.len() - 17) }
+            if can {
+                if spoken == "" { spoken = plain.clone() }
+                auto.put("$plain-orig", track_files(base, "$name (Original)", more))
+            }
+            auto.put(plain, track_files(base, name, more))
+        }
+        lack = lack.filter({ k => !(if k.starts_with("a ") { auto.has(cut(k, 2, k.len())) } else { subs.has(cut(k, 2, k.len())) }) })
+    }
+    (subs, spoken)
+}
+
+/// The best sentence for why there's nothing to play.
+priv fn Tube.why_not(t: Tube, s: Seen) -> str {
+    let p = "playabilityStatus"
+    let why = s.word("$p.errorScreen.playerErrorMessageRenderer.reason")
+    if why == "" { why = s.word("$p.reason") }
+    let box = "$p.errorScreen.playerInterstitialRenderer.content.interstitialViewModel"
+    if why == "" { why = s.word("$box.title.content") }
+    let more = s.word("$p.errorScreen.playerErrorMessageRenderer.subreason")
+    if more == "" { more = s.word("$box.description.content") }
+    if more != "" && more != why { why = "$why. $more" }
+    if why == "" { return "" }
+    let low = std.text.ascii_lower_str(why)
+    while why.ends_with(".") { why = cut(why, 0, why.len() - 1) }
+    if low.contains("sign in") {
+        why = why.replace("This helps protect our community. Learn more", "").trim()
+        while why.ends_with(".") { why = cut(why, 0, why.len() - 1) }
+        return "$why. ${if t.authed { "Your login isn't enough for this one" } else { "Use your login with -b BROWSER" }}"
+    }
+    if s.said("$p.errorScreen.playerCaptchaViewModel") is .Some(_) { return "$why. YouTube wants a captcha solved first" }
+    if low.contains("isn't available, try again later") { return "$why. YouTube is limiting ${if t.authed { "your account" } else { "your address" }} for up to an hour. Pausing between videos helps: -t sleep" }
+    if s.said("microformat.playerMicroformatRenderer.availableCountries") is .Some(v) && low.contains("in your country") { return "$why. It works in: ${std.text.join(all_at(v, "*").map { c => c.as_str() ?? "" }, ", ")}" }
+    why
+}
+
+pub fn Tube.video(mut t: Tube, url: str, id: str) -> Found needs { std.sys.Host } fails { Oops } {
+    t.net.say("YouTube: looking at $id")
+    let s = t.look(url, id)?
+    let page = "https://www.youtube.com/watch?v=$id"
+    let trailer = s.word("playabilityStatus.errorScreen.playerLegacyDesktopYpcTrailerRenderer.trailerVideoId")
+    if trailer != "" {
+        let i = Info.new()
+        i.put("_type", vstr("url"))
+        i.put("url", vstr("https://www.youtube.com/watch?v=$trailer"))
+        return Found { info: i }
+    }
+    let mf = "microformat.playerMicroformatRenderer"
+    let own_words = t.args.contains("lang")
+    let title = s.word("videoDetails.title")
+    let title2 = s.word("$mf.title")
+    if title == "" || (own_words && title2 != "") { title = title2 }
+    if title == "" { title = meta(s.html, "og:title") }
+    let panel = "engagementPanels.*.engagementPanelSectionListRenderer.content.structuredDescriptionContentRenderer.items.*"
+    if title == "" { title = words_at(s.data, "$panel.videoDescriptionHeaderRenderer.title playerOverlays.playerOverlayRenderer.videoDetails.playerOverlayVideoDetailsRenderer.title") }
+    let about = s.said("videoDetails.shortDescription").map_or("", { move v => v.as_str() ?? "" })
+    let about2 = s.word("$mf.description")
+    if (s.said("videoDetails.shortDescription") is .None) || (own_words && about2 != "") { about = about2 }
+    if about == "" { about = str_at(s.data, "$panel.expandableVideoDescriptionBodyRenderer.attributedDescriptionBodyText.content") }
+
+    // Several cameras: one video each.
+    let feeds = s.word("multicamera.playerLegacyMulticameraRenderer.metadataList")
+    if feeds != "" && !t.opts.has("no_playlist") && param(url, "bdlp_one") == "" {
+        let list: Vec<Info> = []
+        for f in feeds.split(",") {
+            let q = unpercent(f)
+            if param(q, "id") == "" { continue }
+            let e = Info.new()
+            e.put("_type", vstr("url_transparent"))
+            e.put("url", vstr("https://www.youtube.com/watch?v=${param(q, "id")}&bdlp_one=1"))
+            e.put("id", vstr(param(q, "id")))
+            e.put("title", vstr(if param(q, "title") != "" { "$title (${param(q, "title")})" } else { title }))
+            list.push(e)
+        }
+        t.net.say("This video has ${list.len()} cameras; --no-playlist takes just $id")
+        let i = Info.new()
+        i.put("_type", vstr("playlist"))
+        i.put("id", vstr(id))
+        i.text("title", title)
+        i.text("description", about)
+        return Found { info: i, feed: .Some(Feed.of(list)) }
+    }
+
+    let i = Info.new()
+    i.put("id", vstr(id))
+    i.put("title", vstr(if title == "" { "YouTube video #$id" } else { title }))
+    let duration = number(s.word("videoDetails.lengthSeconds")) ?? 0.0
+    if duration == 0.0 { duration = number(s.word("$mf.lengthSeconds")) ?? 0.0 }
+    if duration == 0.0 { duration = iso_span(meta(s.html, "duration")) }
+    let live = s.live()
+    let got = t.formats(s, live, duration)?
+    let fs = move got.0
+    let auto = move got.1
+    if live == "post_live" { t.net.say("$id has just ended and YouTube is still processing it; more formats may come later") }
+    if fs.len() == 0 {
+        let why = t.why_not(s)
+        i.text("_problem", if why != "" { "YouTube says: $why" } else { "YouTube sent no formats that bdlp can download" })
+    }
+
+    let tags: Vec<str> = if s.said("videoDetails.keywords") is .Some(v) { all_at(v, "*").map { x => x.as_str() ?? "" } } else { [] }
+    if tags.len() == 0 && s.html != "" {
+        let m = rx("<meta[^>]+property=\"og:video:tag\"[^>]+content=\"([^\"]*)\"")?
+        for c in m.captures_all(s.html) { tags.push(unescape(rx_group(c, s.html, 1))) }
+    }
+    for k in tags {
+        if !k.starts_with("yt:stretch=") { continue }
+        let p = cut(k, 11, k.len()).split(":")
+        if p.len() == 2 && number(p[0].trim()) is .Some(w) && number(p[1].trim()) is .Some(h) && w > 0.0 && h > 0.0 {
+            for f in 0..fs.len() { if fs[f].str("vcodec") != "none" { fs[f].put("stretched_ratio", vnum(w / h)) } }
+        }
+    }
+
+    // Pictures: the ones YouTube names, then the ones that usually exist anyway.
+    let pics: Vec<Info> = []
+    for a in s.answers {
+        pics.append_move(pictures(a.v, "videoDetails.thumbnail.thumbnails.*"))
+        pics.append_move(pictures(a.v, "$mf.thumbnail.thumbnails.*"))
+    }
+    if meta(s.html, "og:image") != "" { let p = Info.new(); p.put("url", vstr(meta(s.html, "og:image"))); pics.push(p) }
+    let sure = ""
+    let widest: u64 = 0
+    for p in pics { if p.int("width") >= widest { widest = p.int("width"); sure = p.str("url") } }
+    let names = "maxresdefault hq720 sddefault hqdefault 0 mqdefault default sd1 sd2 sd3 hq1 hq2 hq3 mq1 mq2 mq3 1 2 3".split(" ")
+    for n in names {
+        for ext in ["webp", "jpg"] {
+            let p = Info.new()
+            p.put("url", vstr("https://i.ytimg.com/vi${if ext == "webp" { "_webp" } else { "" }}/$id/$n${if live == "is_live" { "_live" } else { "" }}.$ext"))
+            pics.push(p)
+        }
+    }
+    let kept: Vec<std.json.Value> = []
+    let had: Set<str> = Set.new()
+    for p in move pics {
+        let u = p.str("url")
+        if had.contains(u) { continue }
+        had.insert(u.clone())
+        let at: i64 = names.len().to_i64()
+        for n in 0..names.len() { if u.contains("/$id/${names[n]}") { at = n.to_i64(); break } }
+        p.put("preference", vsigned((if u.contains(".webp") { 0 } else { -1 }) - 2 * at))
+        kept.push(p.value())
+    }
+    i.put("thumbnails", vlist(kept))
+    i.text("thumbnail", sure)
+    i.put("description", vstr(about))
+    let cid = channel_id(s.word("videoDetails.channelId"))
+    if cid == "" { cid = channel_id(s.word("$mf.externalChannelId")) }
+    if cid == "" { cid = channel_id(meta(s.html, "channelId")) }
+    i.text("channel_id", cid)
+    if cid != "" { i.put("channel_url", vstr("https://www.youtube.com/channel/$cid")) }
+    let begun = iso_secs(s.word("$mf.liveBroadcastDetails.startTimestamp"))
+    let over = iso_secs(s.word("$mf.liveBroadcastDetails.endTimestamp"))
+    if duration == 0.0 && begun is .Some(x) && over is .Some(y) && y > x { duration = (y - x).to_f64() }
+    if duration > 0.0 { i.put("duration", vnum(duration)) }
+    let views = digits(s.word("videoDetails.viewCount"))
+    if views is .None { views = digits(s.word("$mf.viewCount")) }
+    if views is .None { views = digits(meta(s.html, "interactionCount")) }
+    put_num(mut i, "view_count", views)
+    let adult = s.flag("$mf.isFamilySafe") == .Some(false) || meta(s.html, "isFamilyFriendly") == "false" || meta(s.html, "og:restrictions:age") == "18+"
+    i.put("age_limit", vint(if adult { 18 } else { 0 }))
+    i.put("webpage_url", vstr(page))
+    let genre = s.word("$mf.category")
+    if genre == "" { genre = meta(s.html, "genre") }
+    if genre != "" { i.put("categories", vstrs([genre])) }
+    i.put("tags", vstrs(tags))
+    if s.flag("playabilityStatus.playableInEmbed") is .Some(b) { i.put("playable_in_embed", vbool(b)) }
+    i.text("live_status", live)
+    i.put("media_type", vstr(if s.flag("videoDetails.isLiveContent") ?? false { "livestream" } else if s.flag("$mf.isShortsEligible") ?? false { "short" } else { "video" }))
+    put_time(mut i, "release_timestamp", begun)
+
+    // Formats of streams that hold only their end.
+    let start = live == "post_live" || (live == "is_live" && t.opts.has("from_start"))
+    for f in 0..fs.len() {
+        let proto = fs[f].str("protocol")
+        let low: i64 = if start { if fs[f].on("is_from_start") { 0 } else { -10 } }
+            else if live == "is_live" { if proto == "" || proto.starts_with("http") && proto != "http_dash_segments" { -20 } else if proto == "http_dash_segments" { -10 } else { 0 } }
+            else { 0 }
+        if low == 0 { continue }
+        fs[f].put("preference", vnum((fs[f].num("preference") ?? -1.0) + low.to_f64()))
+        note_more(mut fs[f], if low == -20 { "(incomplete)" } else { "(Last 2 hours)" }, " ")
+    }
+
+    let cap = t.captions(s, mut auto)
+    if cap.1 != "" { for f in 0..fs.len() { if fs[f].str("acodec") != "none" && !fs[f].has("language") { fs[f].put("language", vstr(cap.1)) } } }
+    let subs = move cap.0
+    if first_at(s.data, "contents.twoColumnWatchNextResults.conversationBar.liveChatRenderer.continuations.0.reloadContinuationData.continuation") is .Some(_) {
+        let c = Info.new()
+        c.put("url", vstr("https://www.youtube.com/watch?v=$id&bpctr=9999999999&has_verified=1"))
+        c.put("video_id", vstr(id))
+        c.put("ext", vstr("json"))
+        c.put("protocol", vstr(if live == "is_live" || live == "is_upcoming" { "youtube_live_chat" } else { "youtube_live_chat_replay" }))
+        subs.put("live_chat", vlist([c.value()]))
+    }
+    i.put("subtitles", subs.value())
+    i.put("automatic_captions", auto.value())
+    fs.append_move(storyboards(s, duration))
+    let newest = false
+
+    // `t=1m30s` in the link.
+    let tail = "${if url.contains("?") { cut(url, bare(url).len(), url.len()) } else { "" }}&${if url.contains("#") { url.split("#")[1] } else { "" }}"
+    let begin = param("?${tail.replace("?", "").replace("#", "&")}", "start")
+    if begin == "" { begin = param("?${tail.replace("?", "").replace("#", "&")}", "t") }
+    let end = param("?${tail.replace("?", "").replace("#", "&")}", "end")
+    if duration_text(begin) is .Some(x) { i.put("start_time", vnum(x)) }
+    if duration_text(end) is .Some(x) { i.put("end_time", vnum(x)) }
+
+    song(mut i, about)
+    let rows = "contents.twoColumnWatchNextResults.results.results.contents.*"
+    let comments = words_at(s.data, "$rows.itemSectionRenderer.contents.*.commentsEntryPointHeaderRenderer.commentCount")
+    if comments == "" {
+        for p in all_at(s.data, "engagementPanels.*.engagementPanelSectionListRenderer") {
+            let pid = jstr(p, "panelIdentifier")
+            if pid == "comment-item-section" || pid == "engagement-panel-comments-section" { comments = words_at(p, "header.engagementPanelTitleHeaderRenderer.contextualInfo") }
+        }
+    }
+    put_num(mut i, "comment_count", count_text(comments))
+    let ch = chapters_in(s.data, about, duration)
+    if ch.len() > 0 { i.put("chapters", vlist(ch)) }
+    let heat: Vec<std.json.Value> = []
+    for m in all_at(s.data, "frameworkUpdates.entityBatchUpdate.mutations.*.payload.macroMarkersListEntity.markersList") {
+        if jstr(m, "markerType") != "MARKER_TYPE_HEATMAP" { continue }
+        for x in all_at(m, "markers.*") {
+            let h = Info.new()
+            let from = jnum(x, "startMillis")
+            h.put("start_time", vnum(from.to_f64() / 1000.0))
+            h.put("end_time", vnum((from + jnum(x, "durationMillis")).to_f64() / 1000.0))
+            h.put("value", (jat(x, "intensityScoreNormalized") ?? vint(0)).to_owned())
+            heat.push(h.value())
+        }
+    }
+    if heat.len() > 0 { i.put("heatmap", vlist(heat)) }
+
+    let top = first_at(s.data, "$rows.videoPrimaryInfoRenderer") ?? std.json.Value.Null
+    let over_title = words_at(top, "superTitleLink")
+    if over_title != "" {
+        if jstr(top, "superTitleIcon.iconType") == "LOCATION_PIN" { i.put("location", vstr(over_title)) }
+        else {
+            let m = rx("(.+?)\\s*S([0-9]+)\\s*•?\\s*E([0-9]+)")?
+            if m.captures(over_title) is .Some(c) {
+                i.put("series", vstr(rx_group(c, over_title, 1)))
+                put_num(mut i, "season_number", digits(rx_group(c, over_title, 2)))
+                put_num(mut i, "episode_number", digits(rx_group(c, over_title, 3)))
+            }
+        }
+    }
+    let like = str_at(top, "videoActions.menuRenderer.topLevelButtons.*.segmentedLikeDislikeButtonViewModel.likeButtonViewModel.likeButtonViewModel.toggleButtonViewModel.toggleButtonViewModel.defaultButtonViewModel.buttonViewModel.accessibilityText")
+    if like == "" { like = str_at(top, "videoActions.menuRenderer.topLevelButtons.*.toggleButtonRenderer.defaultText.accessibility.accessibilityData.label videoActions.menuRenderer.topLevelButtons.*.segmentedLikeDislikeButtonRenderer.likeButton.toggleButtonRenderer.defaultText.accessibility.accessibilityData.label") }
+    if like.contains("like") { put_num(mut i, "like_count", digits(rx_first("([0-9][0-9,]*)", like).replace(",", ""))) }
+    if first_at(top, "viewCount.videoViewCountRenderer") is .Some(v) {
+        let n = count_at(v, "viewCount")
+        if (jat(v, "isLive") ?? std.json.Value.Null).as_bool() ?? false { put_num(mut i, "concurrent_view_count", n) } else if !i.has("view_count") { put_num(mut i, "view_count", n) }
+    }
+
+    let low = first_at(s.data, "$rows.videoSecondaryInfoRenderer") ?? std.json.Value.Null
+    let owner = first_at(low, "owner.videoOwnerRenderer") ?? std.json.Value.Null
+    let people = all_at(owner, "attributedTitle.commandRuns.*.onTap.innertubeCommand.showDialogCommand.panelLoadingStrategy.inlineContent.dialogViewModel.customContent.listViewModel.listItems.*.listItemViewModel")
+    let names2: Vec<str> = []
+    for p in people { let n = jstr(p, "title.content"); if n != "" { names2.push(n) } }
+    let channel = words_at(owner, "title")
+    if channel == "" { channel = if names2.len() > 0 { names2[0].clone() } else { s.word("videoDetails.author") } }
+    i.text("channel", channel)
+    let fans = count_at(owner, "subscriberCountText")
+    if fans is .None && people.len() > 0 { fans = count_text(rx_first("([0-9][0-9.,]*\\s*[KMB]?)\\s*(?:million |billion )?subscriber", jstr(people[0], "rendererContext.accessibilityContext.label"))) }
+    put_num(mut i, "channel_follower_count", fans)
+    if names2.len() > 0 { i.put("creators", vstrs(names2)) }
+    let handle = handle_of(s.word("$mf.ownerProfileUrl"))
+    if handle == "" { handle = handle_of(str_at(owner, "navigationEndpoint.commandMetadata.webCommandMetadata.url navigationEndpoint.browseEndpoint.canonicalBaseUrl title.runs.*.navigationEndpoint.commandMetadata.webCommandMetadata.url")) }
+    let meta_rows = all_at(low, "metadataRowContainer.metadataRowContainerRenderer.rows.*.metadataRowRenderer")
+    let many = meta_rows.any({ r => (jat(r, "hasDividerLine") ?? std.json.Value.Null).as_bool() ?? false })
+    for r in meta_rows {
+        let v = words_at(r, "contents.0")
+        match words_at(r, "title") {
+            "License" => i.text("license", v)
+            "Album" => if !many { i.text("album", v) }
+            "Artist" => if !many && v != "" { i.put("artists", vstrs([v])) }
+            "Song" => if !many { i.text("track", v) }
+            _ => ()
+        }
+    }
+    if first_at(owner, "badges") is .Some(b) && badges(b).contains("verified") { i.put("channel_is_verified", vbool(true)) }
+    i.text("uploader", channel)
+    i.text("uploader_id", handle)
+    if handle != "" { i.put("uploader_url", vstr("https://www.youtube.com/$handle")) }
+
+    let when = iso_secs(s.word("$mf.uploadDate"))
+    if when is .None { when = iso_secs(meta(s.html, "uploadDate")) }
+    let day = ""
+    if when is .Some(w) { day = date_text(w, "%Y%m%d") } else {
+        day = cut(s.word("$mf.uploadDate").replace("-", ""), 0, std.num.min(8, s.word("$mf.uploadDate").replace("-", "").len()))
+        if day == "" || live == "not_live" || live == "" {
+            if said_time(words_at(top, "dateText"), now_secs()) is .Some(d) { day = date_text(d, "%Y%m%d") }
+        }
+    }
+    i.text("upload_date", day)
+    put_time(mut i, "timestamp", when)
+    // HLS links of fresh uploads are often there before the video is.
+    if live != "is_live" && live != "post_live" && live != "is_upcoming" && day_secs(day) is .Some(d) && now_secs() - d < 3 * 86400 { newest = true }
+    if newest { for f in 0..fs.len() { if fs[f].str("protocol") == "m3u8_native" { fs[f].put("__needs_testing", vbool(true)) } } }
+    if i.get("artists") is .Some(a) { let c = a.to_owned(); i.put("creators", c) }
+    i.text("alt_title", i.str("track"))
+    let bs = if first_at(top, "badges") is .Some(b) { badges(b) } else { [] }
+    let hidden: Option<bool> = if bs.contains("private") { .Some(true) } else { s.flag("videoDetails.isPrivate") }
+    let known = !s.data.is_null() && (hidden is .Some(_))
+    let unlisted: Option<bool> = if bs.contains("unlisted") { .Some(true) } else { s.flag("$mf.isUnlisted") }
+    let open = if bs.contains("public") { "public" } else if hidden ?? false { "private" }
+        else if known && bs.contains("premium") { "premium_only" } else if known && bs.contains("members") { "subscriber_only" }
+        else if adult { "needs_auth" } else if hidden is .Some(_) && (unlisted ?? false) { "unlisted" }
+        else if known && unlisted is .Some(_) { "public" } else { "" }
+    i.text("availability", open)
+    i.put("formats", vlist(fs.map { f => f.value() }))
+    i.put("_format_sort_fields", vstrs("quality,res,fps,hdr:12,source,vcodec,channels,acodec,lang,proto".split(",")))
+    i.put("extractor", vstr("youtube"))
+    i.put("extractor_key", vstr("Youtube"))
+    let section: std.json.Value = .Null
+    for x in all_at(s.data, "$rows.itemSectionRenderer") { if jstr(x, "sectionIdentifier") == "comment-item-section" { section = x.clone(); break } }
+    let stats: Vec<str> = [s.word("playbackTracking.videostatsPlaybackUrl.baseUrl"), s.word("playbackTracking.videostatsWatchtimeUrl.baseUrl")]
+    Found { info: i, cfg: s.cfg.clone(), section, stats }
+}
+
+/// Puts a video in the account's watch history, as watched to the end.
+pub fn Tube.watched(t: Tube, f: Found) needs { std.sys.Host } fails { Oops } {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+    let noise = std.sys.Random.bytes(16) catch { e => fail oops("no random numbers: $e") }
+    let cpn = ""
+    for i in 0..16 { let k = (noise[i] & 63).to_u64(); cpn.push(cut(letters, k, k + 1)) }
+    for k in 0..f.stats.len() {
+        if f.stats[k] == "" { t.net.warn("YouTube gave no link for marking this as watched"); return }
+        let secs = (number(param(f.stats[k], "len")) ?? 1.5) - 1.0
+        let u = f.stats[k].clone()
+        for p in [("ver", "2"), ("cpn", cpn.clone()), ("cmt", "$secs"), ("el", "detailpage")] { u = with_param(u, p.0, p.1) }
+        if k == 1 { u = with_param(with_param(u, "st", "0"), "et", "$secs") }
+        let _ = t.net.get(u, []) catch { Oops { msg, stop, .. } => { if stop { fail Oops { msg, stop } }; t.net.warn("can't mark it as watched: $msg"); return } }
+    }
+}

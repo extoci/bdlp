@@ -1,0 +1,207 @@
+/// Comments under a YouTube video, with their replies.
+namespace bdlp
+
+/// `max_comments=TOTAL,PARENTS,REPLIES,REPLIES_PER_THREAD,DEPTH` and what has been read so far.
+priv struct Talk {
+    total: u64, parents: u64, replies: u64, per: u64, depth: u64,
+    had_parents: u64 = 0, had_replies: u64 = 0,
+    /// How many there should be, as YouTube says.
+    about: Option<u64> = .None,
+    seen: Set<str>, pinned: Set<str>,
+    out: Vec<Info>,
+    cfg: std.json.Value, who: Badge,
+    full: bool = false,
+}
+priv const LOTS: u64 = 1_000_000_000
+
+priv fn new_style(all: std.json.Value, view_model: std.json.Value, parent: str, now: i64) -> Option<Info> {
+    let main: std.json.Value = .Null
+    let bar: std.json.Value = .Null
+    let keys: Vec<str> = [jstr(view_model, "commentKey"), jstr(view_model, "toolbarStateKey")]
+    for i in 0..all.len() {
+        let .Some(m) = all.at_view(i) else { continue }
+        let k = jstr(m, "entityKey")
+        if k == "" || !keys.contains(k) { continue }
+        if jat(m, "payload.commentEntityPayload") is .Some(p) { main = p.to_owned() }
+        if jat(m, "payload.engagementToolbarStateEntityPayload") is .Some(p) { bar = p.to_owned() }
+    }
+    let id = jstr(main, "properties.commentId")
+    if id == "" { return .None }
+    let c = Info.new()
+    c.put("id", vstr(id))
+    c.put("parent", vstr(if parent == "" { "root" } else { parent }))
+    c.put("text", vstr(jstr(main, "properties.content.content")))
+    let likes = count_text(jstr(main, "toolbar.likeCountA11y"))
+    c.put("like_count", if likes is .Some(n) { vint(n) } else { .Null })
+    c.text("author_id", channel_id(jstr(main, "author.channelId")))
+    c.text("author", jstr(main, "author.displayName"))
+    c.text("author_thumbnail", jstr(main, "author.avatarThumbnailUrl"))
+    if jat(main, "author.isCreator") is .Some(b) { c.put("author_is_uploader", b.to_owned()) }
+    if jat(main, "author.isVerified") is .Some(b) { c.put("author_is_verified", b.to_owned()) }
+    let link = str_at(main, "author.channelCommand.innertubeCommand.browseEndpoint.canonicalBaseUrl author.channelCommand.innertubeCommand.commandMetadata.webCommandMetadata.url")
+    if link != "" { c.put("author_url", vstr(resolve("https://www.youtube.com/", link))) }
+    if !bar.is_null() { c.put("is_favorited", vbool(jstr(bar, "heartState") == "TOOLBAR_HEART_STATE_HEARTED")) }
+    said_at(mut c, jstr(main, "properties.publishedTime"), now)
+    c.put("is_pinned", vbool(jat(view_model, "pinnedText") is .Some(_)))
+    .Some(c)
+}
+priv fn said_at(mut c: Info, said: str, now: i64) {
+    c.put("_time_text", vstr(said))
+    if said_time(said, now) is .Some(t) { c.put("timestamp", vsigned(t)) }
+}
+
+priv fn old_style(r: std.json.Value, parent: str, now: i64) -> Option<Info> {
+    let id = jstr(r, "commentId")
+    if id == "" { return .None }
+    let c = Info.new()
+    c.put("id", vstr(id))
+    c.put("parent", vstr(if parent == "" { "root" } else { parent }))
+    c.put("text", vstr(words_at(r, "contentText")))
+    if count_at(r, "voteCount") is .Some(n) { c.put("like_count", vint(n)) }
+    c.text("author_id", channel_id(jstr(r, "authorEndpoint.browseEndpoint.browseId")))
+    c.text("author", words_at(r, "authorText"))
+    let pics = pictures(r, "authorThumbnail.thumbnails.*")
+    if pics.len() > 0 { c.text("author_thumbnail", pics[pics.len() - 1].str("url")) }
+    let link = str_at(r, "authorEndpoint.browseEndpoint.canonicalBaseUrl authorEndpoint.commandMetadata.webCommandMetadata.url")
+    if link != "" { c.put("author_url", vstr(resolve("https://www.youtube.com/", link))) }
+    if jat(r, "authorIsChannelOwner") is .Some(b) { c.put("author_is_uploader", b.to_owned()) }
+    if jat(r, "actionButtons.commentActionButtonsRenderer") is .Some(b) { c.put("is_favorited", vbool(jat(b, "creatorHeart") is .Some(_))) }
+    if jat(r, "authorCommentBadge") is .Some(b) && badges(vlist([b.to_owned()])).contains("verified") { c.put("author_is_verified", vbool(true)) }
+    if jat(r, "pinnedCommentBadge") is .Some(_) { c.put("is_pinned", vbool(true)) }
+    said_at(mut c, words_at(r, "publishedTimeText"), now)
+    .Some(c)
+}
+
+/// Reads one list of threads, or of replies when there's a `parent`.
+priv fn Tube.threads(t: Tube, mut k: Talk, items: Vec<std.json.Value>, all: std.json.Value, parent: str, depth: u64, now: i64) needs { std.sys.Host } fails { Oops } {
+    if depth > k.depth { return }
+    // `max_comments` can limit the replies of one thread, counting every level below it.
+    let start = k.had_replies
+    for item in items {
+        if k.full || k.out.len() >= k.total { k.full = true; return }
+        if parent == "" && k.had_parents >= k.parents { k.full = true; return }
+        if parent != "" && (k.had_replies >= k.replies || k.had_replies - start >= k.per) { return }
+        let thread = jat(item, "commentThreadRenderer").map_or(std.json.Value.Null, { move x => x.to_owned() })
+        let got: Option<Info> = if all.len() == 0 {
+            let r = first_at(thread, "commentRenderer comment.commentRenderer")
+            if r is .None { r = first_at(item, "commentRenderer comment.commentRenderer") }
+            old_style(r ?? .Null, parent, now)
+        } else {
+            let vm = first_at(thread, "commentViewModel.commentViewModel")
+            if vm is .None { vm = first_at(item, "commentViewModel") }
+            new_style(all, vm ?? .Null, parent, now)
+        }
+        let .Some(c) = got else { continue }
+        let id = c.str("id")
+        if c.on("is_pinned") { k.pinned.insert(id.clone()) }
+        if k.seen.contains(id) {
+            // A pinned comment shows up again at its own place in the list.
+            if k.pinned.contains(id) && !c.on("is_pinned") { continue }
+            t.net.warn("YouTube is repeating comments, so that's probably all of ${if parent == "" { "them" } else { "that thread" }}")
+            if parent == "" { k.full = true }
+            return
+        }
+        k.seen.insert(id.clone())
+        if parent == "" { k.had_parents = k.had_parents + 1 } else { k.had_replies = k.had_replies + 1 }
+        k.out.push(c)
+        let .Some(more) = jat(thread, "replies.commentRepliesRenderer") else { continue }
+        let nested = all_at(more, "subThreads.*").filter({ x => jat(x, "commentThreadRenderer") is .Some(_) })
+        if nested.len() > 0 {
+            t.threads(mut k, nested, all, id, depth + 1, now)?
+            if all_at(more, "subThreads.*.continuationItemRenderer").len() == 0 { continue }
+        }
+        if k.had_replies < k.replies { t.talk(mut k, comment_next(more), id, depth + 1, now)? }
+    }
+}
+
+/// The request for more, from whichever list `v` keeps it in.
+priv fn comment_next(v: std.json.Value) -> Option<Info> {
+    if follow(v) is .Some(q) { return .Some(q) }
+    for p in ["contents.*", "items.*", "rows.*", "subThreads.*"] {
+        for x in all_at(v, "$p.continuationItemRenderer") { if follow(x) is .Some(q) { return .Some(q) } }
+    }
+    .None
+}
+
+/// Follows `next` to the end of a comment section, or of one thread's replies.
+priv fn Tube.talk(t: Tube, mut k: Talk, next: Option<Info>, parent: str, depth: u64, now: i64) needs { std.sys.Host } fails { Oops } {
+    if depth > k.depth { return }
+    let .Some(web) = client("web") else { return }
+    let ask = next.clone()
+    let head = parent == ""
+    let page: u64 = 0
+    let start = k.had_replies
+    let items = "onResponseReceivedEndpoints.*.reloadContinuationItemsCommand.continuationItems onResponseReceivedEndpoints.*.appendContinuationItemsAction.continuationItems"
+    while ask.take() is .Some(q) {
+        if k.full || (parent != "" && k.had_replies - start >= k.per) { return }
+        let empty = head || (k.about ?? 1) == 0
+        let need = if empty { "" } else { "onResponseReceivedEndpoints.*.*.continuationItems.*.commentThreadRenderer onResponseReceivedEndpoints.*.*.continuationItems.*.commentViewModel onResponseReceivedEndpoints.*.*.continuationItems.*.commentRenderer" }
+        let v = t.call("next", q, web, k.cfg, k.who, need) catch {
+            Oops { msg, stop, .. } => {
+                if parent == "" || stop || !msg.contains("incomplete data") { fail Oops { msg, stop } }
+                t.net.warn("the replies of one thread are missing: $msg")
+                return
+            }
+        }
+        let visitor = str_at(v, "responseContext.visitorData")
+        if visitor != "" { k.who.visitor = visitor }
+        let all = vlist(all_at(v, "frameworkUpdates.entityBatchUpdate.mutations.*"))
+        for path in items.split(" ") { for list in all_at(v, path) {
+            if ask is .Some(_) { continue }
+            let xs = all_at(list, "*")
+            if head {
+                for x in xs {
+                    let .Some(h) = jat(x, "commentsHeaderRenderer") else { continue }
+                    if count_at(h, "countText commentsCount") is .Some(n) {
+                        k.about = .Some(n)
+                        t.net.say("YouTube: reading about $n comments")
+                    }
+                    let newest = t.arg("comment_sort") != "top"
+                    let menu = jat(h, "sortMenu.sortFilterSubMenuRenderer.subMenuItems.${if newest { 1u64 } else { 0u64 }}") ?? continue
+                    let sorted = follow(vlist([]))
+                    if jat(menu, "serviceEndpoint") is .Some(e) {
+                        let wrap = Info.new()
+                        wrap.put("continuationEndpoint", e.to_owned())
+                        sorted = follow(wrap.value())
+                    }
+                    if sorted is .None { sorted = follow(menu) }
+                    if sorted is .Some(_) { ask = sorted; head = false; break }
+                }
+                // The threads come with the next page, or right here when there's no menu.
+                if ask is .Some(_) { continue }
+                if !(xs.any({ x => jat(x, "commentThreadRenderer") is .Some(_) })) { continue }
+                head = false
+            }
+            t.threads(mut k, xs, all, parent, depth, now)?
+            if k.full { return }
+            let wrap = Info.new()
+            wrap.put("contents", list.clone())
+            ask = comment_next(wrap.value())
+        } }
+        head = false
+        page = page + 1
+        if parent == "" && page % 10 == 0 { t.net.say("YouTube: ${k.out.len()} comments so far") }
+    }
+}
+
+/// Every comment `--extractor-args youtube:max_comments=...` allows, or `None` when they're off.
+pub fn Tube.comments(t: Tube, f: Found, id: str) -> Option<Vec<Info>> needs { std.sys.Host } fails { Oops } {
+    let caps = t.args.lookup("max_comments") ?? []
+    let cap = [LOTS; 5]
+    for i in 0..std.num.min(caps.len(), 5) { if digits(caps[i]) is .Some(n) { cap[i] = n } }
+    let k = Talk { total: cap[0], parents: cap[1], replies: cap[2], per: cap[3], depth: cap[4], seen: Set.new(), pinned: Set.new(), out: [], cfg: f.cfg.clone(), who: Badge {} }
+    t.learn(mut k.who, f.cfg)
+    let next = comment_next(f.section)
+    if next is .None {
+        // Sometimes there are comments even though the page doesn't say where.
+        let b = std.bytes.Bytes.new()
+        b.push_str("\x12\r\x12\x0b$id\x18\x062'\"\x11\"\x0b${id}0\0x\x020\0B\x10comments-section")
+        let q = Info.new()
+        q.put("continuation", vstr(std.enc.base64_str(b.view_of(), .Standard)))
+        next = .Some(q)
+    }
+    t.talk(mut k, next, "", 1, now_secs())?
+    let said = words_at(f.section, "contents.*.messageRenderer.text")
+    if k.out.len() == 0 && said != "" { t.net.warn("YouTube said: $said"); return .None }
+    .Some(k.out)
+}

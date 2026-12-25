@@ -1,0 +1,422 @@
+/// Talking to YouTube: which app bdlp says it is, logins, API calls and the player script.
+namespace bdlp
+
+/// One of YouTube's own apps. The server gives each a different set of formats and demands.
+pub struct Client {
+    name: str, id: str, host: str,
+    /// `clientName`, version, device and so on.
+    who: Info,
+    /// Needs answers from the player script, and which edition of it.
+    js: bool, edition: str,
+    /// Its web page's settings are only good for finding the player.
+    bare: bool,
+    login_only: bool, cookies: bool, ads: bool,
+    /// Which links need a proof-of-origin token: none, `web`, `app`, `apphls` or `always`.
+    proof: str,
+}
+
+priv const CLIENTS: str = r"tv|7|www|TVHTML5|7.20260707.07.00|userAgent=Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)|js tcl cookies|
+tv_downgraded|7|www|TVHTML5|5.20260707|userAgent=Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version|js tcl bare cookies|
+tv_samsung|7|www|TVHTML5|5.20260707|userAgent=Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1~deviceMake=Samsung~deviceModel=UKS9800~osName=Tizen~osVersion=2.4.0|js bare cookies|
+tv_simply|75|www|TVHTML5_SIMPLY|1.0||js tcl|always
+web|1|www|WEB|2.20260708.00.00||js cookies|web
+web_safari|1|www|WEB|2.20260708.00.00|userAgent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)|js cookies|web
+web_embedded|56|www|WEB_EMBEDDED_PLAYER|2.20260708.00.00|userAgent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)|js cookies|web
+web_music|67|music|WEB_REMIX|1.20260707.12.00||js cookies ads|web
+web_creator|62|www|WEB_CREATOR|1.20260708.06.00||js cookies login|web
+mweb|2|www|MWEB|2.20260708.05.00|userAgent=Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)|js cookies ads|web
+android|3|www|ANDROID|21.26.364|androidSdkVersion=#30~userAgent=com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip~osName=Android~osVersion=11||app
+android_vr|28|www|ANDROID_VR|1.65.10|deviceMake=Oculus~deviceModel=Quest 3~androidSdkVersion=#32~userAgent=com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip~osName=Android~osVersion=12L||app
+ios|5|www|IOS|21.26.4|deviceMake=Apple~deviceModel=iPhone16,2~userAgent=com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)~osName=iPhone~osVersion=18.3.2.22D82||apphls
+ios_producer|92|www|IOS_PRODUCER|0.147.945|deviceMake=Apple~deviceModel=iPhone16,2~userAgent=com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)~osName=iPhone~osVersion=18.3.2.22D82||
+visionos|101|www|VISIONOS|1.02|deviceMake=Apple~deviceModel=RealityDevice17,1~userAgent=Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15~osName=visionOS~osVersion=26.5.23O471||"
+
+/// Every client's name, the most useful first.
+pub fn client_names() -> Vec<str> { CLIENTS.split("\n").map { l => l.split("|")[0].clone() } }
+
+pub fn client(name: str) -> Option<Client> {
+    for line in CLIENTS.split("\n") {
+        let f = line.split("|")
+        if f[0] != name { continue }
+        let who = Info.new()
+        who.put("clientName", vstr(f[3]))
+        who.put("clientVersion", vstr(f[4]))
+        for kv in f[5].split("~") {
+            let .Some(at) = kv.find_sub_in(0, kv.len(), "=") else { continue }
+            let v = cut(kv, at + 1, kv.len())
+            who.put(cut(kv, 0, at), if v.starts_with("#") { vint(digits(cut(v, 1, v.len())) ?? 0) } else { vstr(v) })
+        }
+        let has = " ${f[6]} "
+        return .Some(Client {
+            name: name.clone(), id: f[1].clone(), host: "${f[2]}.youtube.com", who,
+            js: has.contains(" js "), edition: if has.contains(" tcl ") { "tcl" } else { "" }, bare: has.contains(" bare "),
+            login_only: has.contains(" login "), cookies: has.contains(" cookies "), ads: has.contains(" ads "), proof: f[7].clone(),
+        })
+    }
+    .None
+}
+
+/// A session with YouTube.
+pub struct Tube {
+    net: Net, opts: Options,
+    /// `--extractor-args youtube:...`, by name.
+    args: Map<str, Vec<str>>,
+    cookies: Map<str, str>,
+    /// Someone's login came with the cookies.
+    authed: bool,
+    lang: str,
+    engine: Option<Runtime>,
+    looked: bool = false,
+    /// Folder for player scripts, or empty for none.
+    cache: str,
+    /// Player scripts by address, and their solved puzzles.
+    codes: Map<str, str>, ns: Map<str, str>, sigs: Map<str, Vec<u64>>,
+    /// A page fetched ahead of its turn: address, data and settings.
+    held: (str, std.json.Value, std.json.Value),
+}
+
+/// Reads `KEY:a=1,2;b=3` items meant for one of `names`.
+pub fn site_args(raw: Vec<str>, names: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for r in raw {
+        let .Some(at) = r.find_sub_in(0, r.len(), ":") else { continue }
+        if !names.contains(" ${std.text.ascii_lower_str(cut(r, 0, at))} ") { continue }
+        for one in cut(r, at + 1, r.len()).split(";") {
+            let p = one.split_once("=") catch { std.NotFound {} => { out.insert(one.trim().replace("-", "_"), [""]); continue } }
+            // A comma can be kept with a backslash.
+            let vals: Vec<str> = p.after.replace("\\,", "\x01").split(",").map { v => v.replace("\x01", ",").trim() }
+            out.insert(std.text.ascii_lower_str(p.before.trim().replace("-", "_")), vals)
+        }
+    }
+    out
+}
+
+/// Where solved scripts are kept, or `""` for nowhere.
+pub fn cache_dir(o: Options) -> str needs { std.sys.Host } {
+    let c = o.get("cache")
+    if c == "no" { return "" }
+    if c != "" { return expand_env(c) }
+    if on_windows() { return if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(d) { "${slashed(d)}/bdlp" } else { "" } }
+    let base = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.cache"
+    if base.starts_with("/") && base != "/.cache" { "$base/bdlp" } else { "" }
+}
+
+pub fn Tube.new(move net: Net, opts: Options) -> Tube needs { std.sys.Host } fails { Oops } {
+    let args = site_args(opts.all("site_args"), " youtube youtubetab youtubepot ")
+    let lang = (args.lookup("lang") ?? ["en"])[0].clone()
+    let cookies: Map<str, str> = Map.new()
+    let jar = ""
+    let pref = ""
+    for line in net.jar.split("\n") {
+        let f = line.split("\t")
+        if f.len() == 7 && (f[0] == ".youtube.com" || f[0] == "#HttpOnly_.youtube.com" || f[0] == "www.youtube.com") {
+            if f[5] == "PREF" { pref = f[6].trim(); continue }
+            cookies.insert(f[5].clone(), f[6].trim())
+        }
+        if line != "" { jar.push("$line\n") }
+    }
+    // Ask for one language and UTC, so that dates and texts can be read.
+    let kept: Vec<str> = []
+    for kv in pref.split("&") { if kv != "" && !kv.starts_with("hl=") && !kv.starts_with("tz=") { kept.push(kv.clone()) } }
+    kept.push("hl=$lang")
+    kept.push("tz=UTC")
+    jar.push(".youtube.com\tTRUE\t/\tTRUE\t0\tPREF\t${std.text.join(kept, "&")}\n")
+    if !cookies.contains("__Secure-3PSID") && !cookies.contains("SOCS") { jar.push(".youtube.com\tTRUE\t/\tTRUE\t0\tSOCS\tCAI\n") }
+    let authed = cookies.contains("LOGIN_INFO") && (cookies.contains("SAPISID") || cookies.contains("__Secure-1PAPISID") || cookies.contains("__Secure-3PAPISID"))
+    let cache = cache_dir(opts)
+    net.jar = jar
+    if authed { net.debug("using a YouTube login") }
+    Tube { net, opts: opts.clone(), args, cookies, authed, lang, engine: .None, cache, codes: Map.new(), ns: Map.new(), sigs: Map.new(), held: ("", .Null, .Null) }
+}
+
+pub fn Tube.arg(t: Tube, key: str) -> str { let v = t.args.lookup(key) ?? return ""; if v.len() > 0 { v[0].clone() } else { "" } }
+pub fn Tube.has_arg(t: Tube, key: str, value: str) -> bool { (t.args.lookup(key) ?? []).contains(value) }
+
+/// The JavaScript engine, looked for once.
+pub fn Tube.runtime(mut t: Tube) -> Option<Runtime> needs { std.sys.Host } fails { Oops } {
+    if !t.looked {
+        t.looked = true
+        if t.opts.get("js") != "no" { t.engine = find_runtime(t.opts.all("js"), t.cache, t.net.tmp)? }
+        if t.engine is .Some(r) { t.net.debug("player scripts run in ${r.path}") }
+    }
+    t.engine.clone()
+}
+
+// Logins.
+
+priv fn sha1_hex(s: str) -> str {
+    let d = std.crypto.sha1(std.bytes.of_str(s).view_of())
+    let v: Vec<u8> = []
+    for i in 0..d.len { v.push(d[i]) }
+    std.text.to_hex(v)
+}
+
+/// The parts of `a||b`: the channel acted for, and the account.
+priv fn sync_parts(sync: str) -> (str, str) {
+    let p = sync.split_once("||") catch { std.NotFound {} => return ("", sync.clone()) }
+    if p.after != "" { (p.before.clone(), p.after.clone()) } else { ("", p.before.clone()) }
+}
+
+/// Who is asking: the ids that tie requests together.
+pub struct Badge { visitor: str = "", sync: str = "", page: str = "", user: str = "", index: str = "", logged_in: bool = false }
+
+/// Collects ids from page settings and API replies. What's already known stays.
+pub fn Tube.learn(t: Tube, mut b: Badge, v: std.json.Value) {
+    if b.visitor == "" { b.visitor = if t.arg("visitor_data") != "" { t.arg("visitor_data") } else { str_at(v, "VISITOR_DATA INNERTUBE_CONTEXT.client.visitorData responseContext.visitorData") } }
+    if b.sync == "" { b.sync = if t.arg("data_sync_id") != "" { t.arg("data_sync_id") } else { str_at(v, "DATASYNC_ID responseContext.mainAppWebResponseContext.datasyncId") } }
+    if b.page == "" { b.page = str_at(v, "DELEGATED_SESSION_ID") }
+    if b.user == "" { b.user = str_at(v, "USER_SESSION_ID") }
+    let ids = sync_parts(b.sync)
+    if b.page == "" { b.page = ids.0 }
+    if b.user == "" { b.user = ids.1 }
+    if b.index == "" && first_at(v, "SESSION_INDEX") is .Some(x) { b.index = show_value(x) }
+    if first_at(v, "LOGGED_IN") is .Some(x) && (x.as_bool() ?? false) { b.logged_in = true }
+}
+
+priv fn Tube.auth_headers(t: Tube, b: Badge, origin: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    if b.page != "" { out.push("X-Goog-PageId: ${b.page}") }
+    if b.page != "" || b.index != "" { out.push("X-Goog-AuthUser: ${if b.index == "" { "0" } else { b.index }}") }
+    let third = t.cookies.lookup("__Secure-3PAPISID") ?? ""
+    let first = t.cookies.lookup("__Secure-1PAPISID") ?? ""
+    let plain = t.cookies.lookup("SAPISID") ?? third
+    let now = now_secs()
+    let all: Vec<str> = []
+    for p in [("SAPISIDHASH", plain), ("SAPISID1PHASH", first), ("SAPISID3PHASH", third)] {
+        if p.1 == "" { continue }
+        let hash = sha1_hex("${if b.user != "" { "${b.user} " } else { "" }}$now ${p.1} $origin")
+        all.push("${p.0} ${now}_$hash${if b.user != "" { "_u" } else { "" }}")
+    }
+    if all.len() > 0 {
+        out.push("Authorization: ${std.text.join(all, " ")}")
+        out.push("X-Origin: $origin")
+    }
+    if b.logged_in { out.push("X-Youtube-Bootstrap-Logged-In: true") }
+    out
+}
+
+/// The `context` of an API call: the page's own if it had one, else the client's.
+priv fn Tube.context(t: Tube, c: Client, cfg: std.json.Value) -> Info {
+    let ctx = Info.from(cfg.get_view("INNERTUBE_CONTEXT") ?? cfg)
+    if !ctx.has("client") {
+        ctx = Info.new()
+        ctx.put("client", c.who.value())
+    }
+    let who = Info.from(field(ctx, "client") ?? c.who.value())
+    who.put("hl", vstr(t.lang))
+    who.put("timeZone", vstr("UTC"))
+    who.put("utcOffsetMinutes", vint(0))
+    if c.name == "tv" && !t.authed && who.get("configInfo") is .Some(ci) {
+        let less = Info.from(ci)
+        less.drop("appInstallData")
+        who.put("configInfo", less.value())
+    }
+    ctx.put("client", who.value())
+    if c.name == "web_embedded" {
+        let third = Info.new()
+        third.put("embedUrl", vstr("https://www.reddit.com/"))
+        ctx.put("thirdParty", third.value())
+    }
+    ctx
+}
+
+/// Calls the API. `need` are paths of which one must be in the reply, else it's asked for again.
+pub fn Tube.call(t: Tube, ep: str, ask: Info, c: Client, cfg: std.json.Value, b: Badge, need: str) -> std.json.Value needs { std.sys.Host } fails { Oops } {
+    let data = Info.new()
+    data.put("context", t.context(c, cfg).value())
+    data.fill(ask)
+    let host_name = if t.arg("innertube_host") != "" { t.arg("innertube_host") } else { c.host.clone() }
+    let origin = "https://$host_name"
+    let version = str_at(cfg, "INNERTUBE_CLIENT_VERSION INNERTUBE_CONTEXT.client.clientVersion")
+    let headers: Vec<str> = [
+        "Content-Type: application/json", "Origin: $origin", "X-YouTube-Client-Name: ${c.id}",
+        "X-YouTube-Client-Version: ${if version != "" { version } else { c.who.str("clientVersion") }}",
+    ]
+    if b.visitor != "" { headers.push("X-Goog-Visitor-Id: ${b.visitor}") }
+    let ua = str_at(cfg, "INNERTUBE_CONTEXT.client.userAgent")
+    if ua == "" { ua = c.who.str("userAgent") }
+    if ua != "" { headers.push("User-Agent: $ua") }
+    if c.cookies { headers.append_move(t.auth_headers(b, origin)) }
+    let n = t.net.clone()
+    // Apps don't send cookies, and some refuse requests that have them.
+    if !c.cookies { n.jar = "" }
+    let body = data.value().encode()
+    let key = t.arg("innertube_key")
+    let url = "$origin/youtubei/v1/$ep?${if key != "" { "key=$key&" } else { "" }}prettyPrint=false"
+    n.debug("${c.name}: $ep")
+    let k: u64 = 1
+    loop {
+        let r = n.fetch_any(url, headers.view_of(), .Some(body.clone()))?
+        let v = r.json() catch { Oops { .. } => std.json.Value.Null }
+        let said = str_at(v, "error.message")
+        if r.status >= 400 {
+            fail if said != "" && r.status != 429 { oops("YouTube said: $said") } else { status_oops(url, r.status) }
+        }
+        for a in all_at(v, "alerts.*.*") {
+            let msg = words_at(a, "text")
+            if msg == "" { continue }
+            if jstr(a, "type") == "ERROR" { fail oops("YouTube said: $msg") }
+            if msg != "Unavailable videos will be hidden during playback" { n.warn("YouTube said: $msg") }
+        }
+        if need == "" || first_at(v, need) is .Some(_) { return v }
+        if k.to_f64() > n.page_tries { fail oops("YouTube keeps sending incomplete data") }
+        n.debug("incomplete data; asking again ($k)")
+        wait_for(n.pause_for("extractor", k, k.to_f64()))?
+        k = k + 1
+    }
+}
+
+/// A web page, as the given client's browser.
+pub fn Tube.page(t: Tube, url: str, c: Client) -> str needs { std.sys.Host } fails { Oops } {
+    let headers: Vec<str> = []
+    if c.who.str("userAgent") != "" { headers.push("User-Agent: ${c.who.str("userAgent")}") }
+    if c.name == "web_embedded" { headers.push("Referer: https://www.reddit.com/") }
+    t.net.get(url, headers.view_of())?.text()
+}
+
+/// The settings a YouTube page carries, or `null`.
+pub fn settings(html: str) -> std.json.Value {
+    let at: u64 = 0
+    while html.find_sub_in(at, html.len(), "ytcfg.set(") is .Some(i) {
+        at = i + 10
+        let rest = cut(html, at, std.num.min(html.floor_char_boundary(at + 8), html.len())).trim_start()
+        if rest.starts_with("{") && object_from(html, at) is .Some(v) && (first_at(v, "INNERTUBE_CONTEXT PLAYER_JS_URL WEB_PLAYER_CONTEXT_CONFIGS") is .Some(_)) { return v }
+    }
+    .Null
+}
+
+/// The settings of a client's home page.
+pub fn Tube.config(t: Tube, c: Client, id: str) -> std.json.Value needs { std.sys.Host } fails { Oops } {
+    let url = match c.name {
+        "web" | "web_safari" => "https://www.youtube.com", "mweb" => "https://m.youtube.com"
+        "web_music" => "https://music.youtube.com", "web_creator" => "https://studio.youtube.com"
+        "web_embedded" => "https://www.youtube.com/embed/$id?html5=1"
+        "tv" | "tv_downgraded" | "tv_samsung" => "https://www.youtube.com/tv"
+        _ => return .Null
+    }
+    if c.login_only && !t.authed { return .Null }
+    let html = t.page(url, c) catch {
+        Oops { msg, stop, .. } => {
+            if stop { fail Oops { msg, stop } }
+            t.net.debug("no settings for ${c.name}: $msg")
+            return .Null
+        }
+    }
+    settings(html)
+}
+
+// The player script.
+
+/// The address of the player script in page settings, or `""`.
+pub fn player_in(cfg: std.json.Value) -> str {
+    let u = str_at(cfg, "PLAYER_JS_URL WEB_PLAYER_CONTEXT_CONFIGS.*.jsUrl")
+    if u == "" { "" } else { resolve("https://www.youtube.com/", u) }
+}
+/// The id in a player's address.
+pub fn player_id(url: str) -> str { rx_first("/s/player/([a-zA-Z0-9_-]{8,})/", url) }
+
+/// The player `c` should use, given the ones its page and the watch page name.
+pub fn Tube.player_url(t: Tube, c: Client, found: str) -> str needs { std.sys.Host } fails { Oops } {
+    let url = found.clone()
+    let forced = t.arg("player_js_version").split("@")
+    let id = if forced.len() == 2 { forced[1].clone() } else { player_id(url) }
+    if id == "" {
+        // Any page will do for the id.
+        let js = t.net.get("https://www.youtube.com/iframe_api", [])?.text()
+        id = rx_first("player\\\\?/([0-9a-fA-F]{8})\\\\?/", js)
+        if id == "" { fail oops("couldn't find YouTube's player script") }
+        url = ""
+    }
+    if c.edition == "tcl" { return "https://www.youtube.com/s/player/$id/player_ias_tcl.vflset/en_US/base.js" }
+    if url == "" { return "https://www.youtube.com/s/player/$id/player_ias.vflset/en_US/base.js" }
+    if forced.len() == 2 { return url.replace(player_id(url), id) }
+    url
+}
+
+priv fn player_key(url: str) -> str { safe_part("${player_id(url)}-${url.replace("/", "-").split("${player_id(url)}-")[url.replace("/", "-").split("${player_id(url)}-").len() - 1]}", true) }
+
+/// The player script itself, from memory, disk or YouTube.
+pub fn Tube.code(mut t: Tube, url: str) -> str needs { std.sys.Host } fails { Oops } {
+    if t.codes.lookup(url) is .Some(c) { return c }
+    let key = player_key(url)
+    let path = "${t.cache}/$key.js"
+    if t.cache != "" && (std.sys.Fs.exists(path) ?? false) {
+        let c = std.sys.Fs.read_text(path) catch { _ => "" }
+        if c != "" { t.codes.insert(url.clone(), c.clone()); return c }
+    }
+    let c = t.net.get(url, [])?.text()
+    t.keep("$key.js", c, player_id(url))
+    t.codes.insert(url.clone(), c.clone())
+    c
+}
+/// Saves something in the cache folder and clears out what belongs to old players.
+priv fn Tube.keep(t: Tube, name: str, text: str, id: str) needs { std.sys.Host } {
+    if t.cache == "" { return }
+    std.sys.Fs.make_dir_all(t.cache) catch { std.sys.IoError { .. } => return }
+    let old: Vec<std.sys.DirEntry> = std.sys.Fs.list(t.cache) catch { std.sys.IoError { .. } => [] }
+    for e in old { if (e.name.ends_with(".js") || e.name.ends_with(".json")) && !e.name.starts_with(id) { std.sys.Fs.remove("${t.cache}/${e.name}") catch { std.sys.IoError { .. } => () } } }
+    std.sys.Fs.write_atomic("${t.cache}/$name", std.bytes.of_str(text).view_of()) catch { std.sys.IoError { .. } => () }
+}
+
+/// The player's date stamp, which player requests must carry.
+pub fn Tube.stamp(mut t: Tube, url: str) -> u64 needs { std.sys.Host } fails { Oops } {
+    let forced = t.arg("player_js_version").split("@")
+    if forced.len() == 2 && digits(forced[0]) is .Some(n) { return n }
+    let code = t.code(url)?
+    digits(rx_first("(?:signatureTimestamp|sts)\\s*:\\s*([0-9]{5,8})", code)) ?? 0
+}
+
+/// Solves the given puzzles of one player, all in one go. The answers stay in `t`.
+pub fn Tube.solve(mut t: Tube, url: str, ns: Vec<str>, sigs: Vec<u64>) needs { std.sys.Host } fails { Oops } {
+    let key = player_key(url)
+    let want_n: Vec<str> = []
+    let want_s: Vec<u64> = []
+    for n in ns { if !t.ns.contains("$key $n") && !want_n.contains(n) { want_n.push(n.clone()) } }
+    // Signature orders never change for a player, so they are kept on disk.
+    let file = "${t.cache}/$key.json"
+    let saved = std.json.Value.Null
+    if t.cache != "" && sigs.len() > 0 && (std.sys.Fs.exists(file) ?? false) {
+        saved = std.json.Value.parse(std.sys.Fs.read_text(file) catch { _ => "null" }) catch { _ => .Null }
+    }
+    for s in sigs {
+        if t.sigs.contains("$key $s") { continue }
+        if jat(saved, "$s") is .Some(xs) {
+            let order: Vec<u64> = []
+            for i in 0..xs.len() { if xs.at_view(i) is .Some(x) { order.push(x.as_u64() ?? 0) } }
+            if order.len() > 0 { t.sigs.insert("$key $s", order); continue }
+        }
+        if !want_s.contains(s) { want_s.push(s) }
+    }
+    if want_n.len() == 0 && want_s.len() == 0 { return }
+    let .Some(js) = t.runtime()? else { fail oops("solving YouTube's player script needs bun, deno or node") }
+    let code = t.code(url)?
+    let got = js.solve(t.net.tmp, code, want_n, want_s)?
+    got.n.for_each({ k, v => t.ns.insert("$key $k", v.clone()) })
+    let all = Info.from(saved)
+    got.sig.for_each({ k, v => {
+        t.sigs.insert("$key $k", v.clone())
+        all.put("$k", vlist(v.map { x => vint(x) }))
+    } })
+    if got.sig.len() > 0 { t.keep("$key.json", all.value().encode(), player_id(url)) }
+    t.net.debug("solved ${got.n.len()} of ${want_n.len()} n values and ${got.sig.len()} of ${want_s.len()} signatures")
+}
+pub fn Tube.n_of(t: Tube, url: str, n: str) -> str { t.ns.lookup("${player_key(url)} $n") ?? "" }
+/// `s` put in order, or `""` if that puzzle isn't solved.
+pub fn Tube.sig_of(t: Tube, url: str, s: str) -> str {
+    let order = t.sigs.lookup("${player_key(url)} ${s.len()}") ?? return ""
+    let out: str = ""
+    for i in order { if i < s.len() { out.push(cut(s, i, i + 1)) } }
+    out
+}
+
+/// A proof-of-origin token the person passed in, for `gvs` (media), `player` or `subs`.
+pub fn Tube.token(t: Tube, c: Client, use_for: str) -> str {
+    for raw in t.args.lookup("po_token") ?? [] {
+        let p = raw.split_once("+") catch { std.NotFound {} => continue }
+        let who = p.before.split(".")
+        if std.text.ascii_lower_str(who[0]) != c.name { continue }
+        if (if who.len() > 1 { std.text.ascii_lower_str(who[1]) } else { "gvs" }) != use_for { continue }
+        return rx_first("^([A-Za-z0-9_=%-]+)", p.after).replace("%3D", "=")
+    }
+    ""
+}

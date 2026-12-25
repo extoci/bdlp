@@ -1,0 +1,194 @@
+/// The sites besides YouTube: Vimeo, links to media files, and pages with a video in plain sight.
+namespace bdlp
+
+/// Video ID and, for unlisted ones, the hash.
+pub fn vimeo_id(url: str) -> Option<(str, str)> {
+    let h = host(url)
+    if h != "vimeo.com" && h != "player.vimeo.com" { return .None }
+    let parts = bare(url).split("/")
+    for i in 3..parts.len() {
+        if digits(parts[i]) is .Some(_) {
+            let hash = param(url, "h")
+            if hash == "" && i + 1 < parts.len() { hash = parts[i + 1].clone() }
+            return .Some((parts[i].clone(), rx_first("^([A-Za-z0-9_-]+)$", hash)))
+        }
+    }
+    .None
+}
+
+priv fn with_headers(mut f: Info, headers: [str]) {
+    let h = Info.new()
+    for x in headers { if x.find_sub_in(0, x.len(), ":") is .Some(at) { h.put(cut(x, 0, at), vstr(cut(x, at + 1, x.len()).trim())) } }
+    f.put("http_headers", h.value())
+}
+/// Adds an HLS playlist's formats and subtitles to `fs` and `subs`.
+priv fn add_hls(n: Net, url: str, headers: [str], mut fs: Vec<Info>, mut subs: Info) needs { std.sys.Host } fails { Oops } {
+    let r = n.get(url, headers)?
+    let got = hls_formats(r.text(), r.url)?
+    for f in move got.0 { with_headers(mut f, headers); fs.push(f) }
+    let by: Map<str, Vec<std.json.Value>> = Map.new()
+    let langs: Vec<str> = []
+    for s in got.1 {
+        let o = Info.new()
+        o.put("url", vstr(s.2))
+        o.put("ext", vstr("vtt"))
+        o.put("protocol", vstr("m3u8_native"))
+        o.text("name", s.1)
+        let had = by.lookup(s.0) ?? []
+        if had.len() == 0 { langs.push(s.0.clone()) }
+        had.push(o.value())
+        by.insert(s.0.clone(), had)
+    }
+    for l in langs { subs.put(l, vlist(by.lookup(l) ?? [])) }
+}
+
+priv fn site_info(key: str, id: str, title: str, page: str) -> Info {
+    let i = Info.new()
+    i.put("id", vstr(id))
+    i.put("title", vstr(title))
+    i.put("webpage_url", vstr(page))
+    i.put("extractor", vstr(std.text.ascii_lower_str(key)))
+    i.put("extractor_key", vstr(key))
+    i.put("_type", vstr("video"))
+    i
+}
+
+priv fn vimeo(n: Net, id: str, hash: str, referer: str) -> Found needs { std.sys.Host } fails { Oops } {
+    let headers: Vec<str> = ["Referer: $referer"]
+    let v = n.get("https://player.vimeo.com/video/$id/config${if hash != "" { "?h=$hash" } else { "" }}", headers.view_of())?.json()?
+    let i = site_info("Vimeo", id, jstr(v, "video.title"), "https://vimeo.com/$id${if hash != "" { "/$hash" } else { "" }}")
+    i.text("uploader", jstr(v, "video.owner.name"))
+    i.text("uploader_url", jstr(v, "video.owner.url"))
+    i.count("duration", jnum(v, "video.duration"))
+    i.text("thumbnail", jstr(v, "video.thumbnail_url"))
+    let fs: Vec<Info> = []
+    for f in all_at(v, "request.files.progressive.*") {
+        let o = Info.new()
+        o.put("format_id", vstr("http-${jstr(f, "quality")}"))
+        o.put("url", vstr(jstr(f, "url")))
+        o.put("ext", vstr("mp4"))
+        o.count("height", jnum(f, "height"))
+        o.count("width", jnum(f, "width"))
+        o.count("fps", jnum(f, "fps"))
+        with_headers(mut o, headers.view_of())
+        fs.push(o)
+    }
+    let cdn = jstr(v, "request.files.hls.default_cdn")
+    let subs = Info.new()
+    let master = jstr(v, "request.files.hls.cdns.$cdn.avc_url")
+    if master == "" { master = jstr(v, "request.files.hls.cdns.$cdn.url") }
+    if master != "" { add_hls(n, master, headers.view_of(), mut fs, mut subs)? }
+    for t in all_at(v, "request.text_tracks.*") {
+        let o = Info.new()
+        o.put("url", vstr(resolve("https://player.vimeo.com/", jstr(t, "url"))))
+        o.put("ext", vstr("vtt"))
+        subs.put(jstr(t, "lang"), vlist([o.value()]))
+    }
+    i.put("subtitles", subs.value())
+    i.put("formats", vlist(fs.map { f => f.value() }))
+    Found { info: i }
+}
+
+priv const MEDIA: str = " mp4 webm mkv mov m4v m4a mp3 ogg opus wav flac ts "
+priv const SOUND: str = " m4a mp3 ogg opus wav flac "
+
+priv fn direct(url: str, ext: str, id: str, headers: [str]) -> Info {
+    let f = Info.new()
+    f.put("format_id", vstr(id))
+    f.put("url", vstr(url))
+    f.put("ext", vstr(ext))
+    if SOUND.contains(" $ext ") { f.put("vcodec", vstr("none")) }
+    with_headers(mut f, headers)
+    f
+}
+priv fn leaf_title(url: str) -> str {
+    let leaf = unpercent(base_name(bare(url)))
+    let stem = split_ext(leaf).0
+    if stem != "" { stem } else if leaf != "" { leaf } else { host(url) }
+}
+
+priv fn add_link(mut out: Vec<str>, u: str) {
+    let e = url_ext(u)
+    if (e == "m3u8" || MEDIA.contains(" $e ")) && !out.contains(u) { out.push(u.clone()) }
+}
+/// Every media link on a page: metadata, tags and inline JSON alike.
+pub fn media_links(html: str, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream", "og:audio"] {
+        let u = meta(html, name)
+        if u != "" { add_link(mut out, resolve(base, u)) }
+    }
+    // Any quoted string that ends in a media extension.
+    for q in ["\"", "'"] {
+        for p in html.split_views(q.clone()) {
+            if p.len() < 5 || p.len() > 4096 || p.contains("<") || p.contains(" ") || p.contains("\n") || !p.contains(".") { continue }
+            add_link(mut out, resolve(base, unescape(p.to_owned())))
+        }
+    }
+    out
+}
+
+/// Asks the site behind `url`, when it isn't YouTube.
+pub fn look_elsewhere(n: Net, url: str, files_ok: bool) -> Found needs { std.sys.Host } fails { Oops } {
+    let local = url.starts_with("file:")
+    if local && !files_ok { fail oops("file: addresses need --enable-file-urls") }
+    if !local && !(url.starts_with("http://") || url.starts_with("https://")) { fail oops("$url isn't a web address") }
+    if vimeo_id(url) is .Some(v) { return vimeo(n, v.0, v.1, url)? }
+    let headers: Vec<str> = if local { [] } else { ["Referer: ${origin(url)}/"] }
+    // Names repeat within a site, so tell files apart by a bit of the address's hash.
+    let hash = cut(std.text.to_hex(std.crypto.sha256(url).to_vec()), 0, 6)
+    let i = site_info("Generic", hash, leaf_title(url), url)
+    let ext = url_ext(url)
+    let one = ""
+    let at = url.clone()
+    if MEDIA.contains(" $ext ") { one = ext.clone() }
+    let html = ""
+    let kind = ""
+    if one == "" {
+        // The first 8 MB only, in case this is a big file without an extension.
+        let r = n.fetch(url, headers.view_of(), .None, "range = \"0-8388607\"\n")?
+        kind = r.kind.split(";")[0].trim()
+        at = r.url.clone()
+        if kind.starts_with("video/") || (kind.starts_with("audio/") && !kind.contains("mpegurl")) {
+            let e = kind.split("/")[1].clone()
+            one = match e { "mpeg" => "mp3", "quicktime" => "mov", "x-matroska" => "mkv", "mp4" => if kind.starts_with("audio/") { "m4a" } else { "mp4" }, _ => e.clone() }
+            if !MEDIA.contains(" $one ") { one = "mp4" }
+        } else { html = r.text() }
+    }
+    if one != "" {
+        i.put("direct", vbool(true))
+        i.put("formats", vlist([direct(at, one, "0", headers.view_of()).value()]))
+        return Found { info: i }
+    }
+    let fs: Vec<Info> = []
+    let subs = Info.new()
+    if html.starts_with("#EXTM3U") || kind.contains("mpegurl") || ext == "m3u8" { add_hls(n, url, headers.view_of(), mut fs, mut subs)? }
+    else if kind.contains("dash+xml") || ext == "mpd" { fs = dash_formats(html, at)? }
+    else {
+        let title = meta(html, "og:title")
+        if title == "" { title = unescape(between(html, "<title>", "</title>") ?? "").trim() }
+        if title != "" { i.put("title", vstr(title)) }
+        i.text("description", meta(html, "og:description"))
+        i.text("thumbnail", meta(html, "og:image"))
+        let links = media_links(html, at)
+        if links.len() == 0 {
+            // An embedded player from a site bdlp knows?
+            let yt = rx_first("(?:youtube(?:-nocookie)?\\.com/(?:embed/|watch\\?v=)|youtu\\.be/)([A-Za-z0-9_-]{11})", html)
+            if yt != "" { return Found { info: link_to("https://www.youtube.com/watch?v=$yt", yt, "") } }
+            if between(html, "player.vimeo.com/video/", "\"") is .Some(e) {
+                if vimeo_id("https://player.vimeo.com/video/${unescape(e)}") is .Some(v) { return vimeo(n, v.0, v.1, url)? }
+            }
+            fail oops("no video found on ${host(url)}. If it needs a login, try -b helium or -b ardia; otherwise bdlp doesn't know this site")
+        }
+        for l in links {
+            let e = url_ext(l)
+            if e == "m3u8" {
+                try { add_hls(n, l, headers.view_of(), mut fs, mut subs)? } catch { x => if x.stop { fail x } }
+            } else { fs.push(direct(l, e, "file${fs.len() + 1}", headers.view_of())) }
+        }
+        if fs.len() == 0 { fail oops("found video links on ${host(url)}, but none of them work") }
+    }
+    i.put("subtitles", subs.value())
+    i.put("formats", vlist(fs.map { f => f.value() }))
+    Found { info: i }
+}

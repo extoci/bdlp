@@ -1,0 +1,178 @@
+/// Finding things in big JSON replies and in the scripts of a web page.
+namespace bdlp
+
+/// Everything at `path`, where `*` stands for every item of a list or object: `a.*.b`.
+pub fn all_at(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    walk(v, path.split("."), 0, mut out)
+    out
+}
+priv fn walk(v: std.json.Value, keys: Vec<str>, at: u64, mut out: Vec<std.json.Value>) {
+    if at >= keys.len() {
+        if !v.is_null() { out.push(v.clone()) }
+        return
+    }
+    if keys[at] == "*" {
+        match v {
+            .List { items } => { for i in 0..items.len() { walk(items[i], keys, at + 1, mut out) } }
+            .Object { values, .. } => { for i in 0..values.len() { walk(values[i], keys, at + 1, mut out) } }
+            _ => ()
+        }
+        return
+    }
+    let next: Option<view std.json.Value> = if v.is_array() { match digits(keys[at]) { .Some(i) => v.at_view(i), .None => .None } } else { v.get_view(keys[at]) }
+    if next is .Some(x) { walk(x, keys, at + 1, mut out) }
+}
+
+/// The first thing found at any of `paths` (separated by spaces).
+pub fn first_at(v: std.json.Value, paths: str) -> Option<std.json.Value> {
+    for p in paths.split(" ") {
+        let got = all_at(v, p)
+        if got.len() > 0 { return .Some(got[0].clone()) }
+    }
+    .None
+}
+/// The first text found, as it is.
+pub fn str_at(v: std.json.Value, paths: str) -> str {
+    for p in paths.split(" ") { for x in all_at(v, p) { if x.as_str() is .Some(s) && s != "" { return s } } }
+    ""
+}
+
+/// The text of one of YouTube's text objects: plain, in runs, or a view model.
+pub fn words(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    let s = jstr(v, "simpleText")
+    if s != "" { return s }
+    let out: str = ""
+    let runs = if v.is_array() { v.clone() } else { first_at(v, "runs") ?? return jstr(v, "content") }
+    for i in 0..runs.len() { if runs.at_view(i) is .Some(r) { out.push(jstr(r, "text")) } }
+    if out == "" { jstr(v, "content") } else { out }
+}
+/// `words` of the first path that has any.
+pub fn words_at(v: std.json.Value, paths: str) -> str {
+    for p in paths.split(" ") { for x in all_at(v, p) { let t = words(x); if t != "" { return t } } }
+    ""
+}
+pub fn count_at(v: std.json.Value, paths: str) -> Option<u64> { let t = words_at(v, paths); if t == "" { .None } else { count_text(t) } }
+
+/// Every object stored under `key`, however deep. Doesn't look inside the ones it finds.
+pub fn every(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    every_in(v, key, mut out)
+    out
+}
+priv fn every_in(v: std.json.Value, key: str, mut out: Vec<std.json.Value>) {
+    match v {
+        .List { items } => { for i in 0..items.len() { every_in(items[i], key, mut out) } }
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys[i] == key { out.push(values[i].clone()) } else { every_in(values[i], key, mut out) } }
+        }
+        _ => ()
+    }
+}
+
+/// The JSON object that starts at the first `{` at or after `from`.
+pub fn object_from(s: str, from: u64) -> Option<std.json.Value> {
+    let b: [u8] = s
+    let at = from
+    while at < b.len() && b[at] != '{' { at = at + 1 }
+    let start = at
+    let depth: u64 = 0
+    let quoted = false
+    while at < b.len() {
+        let c = b[at]
+        if quoted { if c == '\\' { at = at + 1 } else if c == '"' { quoted = false } }
+        else if c == '"' { quoted = true }
+        else if c == '{' { depth = depth + 1 }
+        else if c == '}' {
+            depth = depth - 1
+            if depth == 0 {
+                let v = std.json.Value.parse_bytes(b[start..at + 1]) catch { _ => return .None }
+                return .Some(v)
+            }
+        }
+        at = at + 1
+    }
+    .None
+}
+/// The object a page's script assigns after `marker`, trying every place the marker occurs.
+pub fn object_after(s: str, marker: str) -> Option<std.json.Value> {
+    let at: u64 = 0
+    while s.find_sub_in(at, s.len(), marker) is .Some(i) {
+        at = i + marker.len()
+        let k = at
+        let b: [u8] = s
+        while k < b.len() && (b[k] == ' ' || b[k] == '=' || b[k] == ']' || b[k] == '"' || b[k] == '(') { k = k + 1 }
+        if k < b.len() && b[k] == '{' && object_from(s, k) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// `content` of the page's `<meta>` tag called `name`, or `""`.
+pub fn meta(html: str, name: str) -> str {
+    let k = rx("(?i)<meta[^>]+(?:itemprop|name|property|id|http-equiv)=[\"']?${name.replace(".", "\\.")}[\"']?[^>]*>") catch { Oops { .. } => return "" }
+    let .Some(c) = k.captures(html) else { return "" }
+    let tag = rx_group(c, html, 0)
+    let a = rx_first("(?i)content=\"([^\"]*)\"", tag)
+    unescape(if a != "" { a } else { rx_first("(?i)content='([^']*)'", tag) })
+}
+
+pub fn percent(s: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+pub fn unpercent(s: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+/// The decoded value of query parameter `name` in a URL or query string.
+pub fn param(url: str, name: str) -> str { unpercent(query(if url.contains("?") { url } else { "?$url" }, name)) }
+/// `url` with the parameter set, or removed when `value` is empty.
+pub fn with_param(url: str, name: str, value: str) -> str {
+    let frag = ""
+    let u = url.clone()
+    if u.find_sub_in(0, u.len(), "#") is .Some(i) { frag = cut(u, i, u.len()); u = cut(u, 0, i) }
+    let p = u.split_once("?") catch { std.NotFound {} => return if value == "" { url.clone() } else { "$u?$name=${percent(value)}$frag" } }
+    let kept: Vec<str> = []
+    let done = false
+    for kv in p.after.split("&") {
+        if kv.starts_with("$name=") {
+            if value != "" && !done { kept.push("$name=${percent(value)}"); done = true }
+        } else if kv != "" { kept.push(kv.clone()) }
+    }
+    if value != "" && !done { kept.push("$name=${percent(value)}") }
+    "${p.before}${if kept.len() > 0 { "?" } else { "" }}${std.text.join(kept, "&")}$frag"
+}
+
+/// `2024-01-31T12:30:00-08:00` as seconds, only when it has a time and a zone.
+pub fn iso_secs(s: str) -> Option<i64> {
+    if !s.contains("T") { return .None }
+    let t = std.time.parse_rfc3339(s) catch { _ => return .None }
+    .Some(t.ns / 1_000_000_000)
+}
+
+/// `Jan 31, 2024`, `Premiered 6 days ago`, `2024-01-31`... as seconds.
+pub fn said_time(text: str, now: i64) -> Option<i64> {
+    let t = std.text.ascii_lower_str(text)
+    let ago = rx("([0-9]+)\\s*(seconds?|secs?|s|minutes?|min|hours?|hr|h|days?|d|weeks?|wk|w|months?|mo|years?|yr|y)\\s*ago") catch { Oops { .. } => return .None }
+    if ago.captures(t) is .Some(c) {
+        let n = (digits(rx_group(c, t, 1)) ?? 0).to_i64()
+        let u = rx_group(c, t, 2)
+        if u.starts_with("mo") { return .Some(day_text("today-${n}months", now).map_or(now, { move d => d * 86400 + floor_mod(now, 86400) })) }
+        if u.starts_with("y") { return .Some(day_text("today-${n}years", now).map_or(now, { move d => d * 86400 + floor_mod(now, 86400) })) }
+        let k: i64 = if u.starts_with("s") { 1 } else if u.starts_with("m") { 60 } else if u.starts_with("h") { 3600 } else if u.starts_with("d") { 86400 } else { 604800 }
+        return .Some(now - n * k)
+    }
+    if t.contains("today") || t.contains("now") { return .Some(now) }
+    if t.contains("yesterday") { return .Some(now - 86400) }
+    let named = rx("([a-z]{3})[a-z]*\\.? ([0-9]{1,2}),? ([0-9]{4})") catch { Oops { .. } => return .None }
+    if named.captures(t) is .Some(c) {
+        let .Some(m) = "janfebmaraprmayjunjulaugsepoctnovdec".find_sub_in(0, 36, rx_group(c, t, 1)) else { return .None }
+        return day_secs("${rx_group(c, t, 3)}${two(m / 3 + 1)}${two(digits(rx_group(c, t, 2)) ?? 1)}")
+    }
+    let plain = rx("([0-9]{4})-([0-9]{2})-([0-9]{2})") catch { Oops { .. } => return .None }
+    if plain.captures(t) is .Some(c) { return day_secs("${rx_group(c, t, 1)}${rx_group(c, t, 2)}${rx_group(c, t, 3)}") }
+    .None
+}

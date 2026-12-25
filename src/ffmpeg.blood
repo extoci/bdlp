@@ -1,0 +1,266 @@
+/// Running ffmpeg and ffprobe, which do everything that needs decoding or another container.
+namespace bdlp
+
+pub struct Tools {
+    net: Net, ffmpeg: str, ffprobe: str,
+    /// It has Fraunhofer's AAC encoder.
+    fdk: bool,
+    /// `--postprocessor-args` by lowercase name.
+    extra: Map<str, Vec<str>>,
+}
+
+/// A file for ffmpeg, with the options that go before it.
+pub struct Leg { path: str, opts: Vec<str> = [] }
+
+/// Splits `dir/name.ext` into `dir/name` and `ext`.
+pub fn split_ext(path: str) -> (str, str) {
+    let leaf = base_name(path)
+    let dot = leaf.rsplit_once(".") catch { std.NotFound {} => return (path.clone(), "") }
+    if dot.before.trim_start() == "" || dot.before.replace(".", "") == "" { return (path.clone(), "") }
+    (cut(path, 0, path.len() - dot.after.len() - 1), dot.after.clone())
+}
+pub fn base_name(path: str) -> str { let p = path.rsplit_once("/") catch { std.NotFound {} => return path.clone() }; p.after.clone() }
+/// The folder part of a path, or `""` when it has none.
+pub fn dir_name(path: str) -> str { let p = path.rsplit_once("/") catch { std.NotFound {} => return "" }; if p.before == "" { "/" } else { p.before.clone() } }
+/// `a.webm` with another extension. When `was` is given and isn't the extension, `ext` is added instead.
+pub fn with_ext(path: str, ext: str, was: str) -> str {
+    let p = split_ext(path)
+    if was == "" || p.1 == was { "${p.0}.$ext" } else { "$path.$ext" }
+}
+/// `a.webm` as `a.MIDDLE.webm`.
+pub fn middle_ext(path: str, middle: str) -> str { let p = split_ext(path); if p.1 == "" { "$path.$middle" } else { "${p.0}.$middle.${p.1}" } }
+
+/// Runs a program to its end, unless Ctrl-C comes first.
+pub fn run_tool(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Host } fails { Oops } {
+    let sig = watch()?
+    defer std.sys.Signals.close(move sig) ?? ()
+    let child = std.sys.spawn_stdin(cmd) catch { _ => fail oops("couldn't start ${base_name(cmd.program)}") }
+    child.close_stdin()
+    let printed = std.bytes.Bytes.new()
+    while listen(mut child, mut printed) {
+        if stopped(sig) {
+            std.sys.PipeChild.abort(move child)
+            fail Oops { msg: "stopped", stop: true }
+        }
+    }
+    let out = std.sys.PipeChild.close(move child) catch { e => fail oops("${base_name(cmd.program)} failed: $e") }
+    std.sys.Output { status: out.status, stdout: "${std.text.from_utf8_lossy(printed.view_of())}${out.stdout}", stderr: out.stderr.clone() }
+}
+pub fn went_well(o: std.sys.Output) -> bool { o.status is .Code { code: 0 } }
+
+priv fn try_version(path: str, flag: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, flag)
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    if went_well(r) { "${r.stdout}${r.stderr}" } else { "" }
+}
+
+/// `NAME:ARGS` items by lowercase name; without a name they are for everything.
+pub fn tool_args(items: Vec<str>) -> Map<str, Vec<str>> fails { Oops } {
+    let out: Map<str, Vec<str>> = Map.new()
+    let m = rx("^([a-zA-Z0-9_]+(?:\\+[a-zA-Z0-9_]+)?(?:,[a-zA-Z0-9_]+(?:\\+[a-zA-Z0-9_]+)?)*):([\\s\\S]*)$")?
+    for x in items {
+        let names = "default"
+        let rest = x.clone()
+        if m.captures(x) is .Some(c) { names = std.text.ascii_lower_str(rx_group(c, x, 1)); rest = rx_group(c, x, 2) }
+        for n in names.split(",") {
+            let had = out.lookup(n) ?? []
+            had.append_move(shell_words(rest)?)
+            out.insert(n.clone(), had)
+        }
+    }
+    out
+}
+
+pub fn find_tools(n: Net, o: Options) -> Option<Tools> needs { std.sys.Host } fails { Oops } {
+    let ffmpeg = "ffmpeg"
+    let ffprobe = "ffprobe"
+    let where_is = expand_env(o.get("ffmpeg"))
+    if where_is != "" {
+        let st = std.sys.Fs.stat(where_is) catch { _ => { n.warn("there is no $where_is; going on without ffmpeg"); return .None } }
+        if st.kind == std.sys.FileKind.Dir { ffmpeg = "$where_is/ffmpeg"; ffprobe = "$where_is/ffprobe" }
+        else {
+            ffmpeg = where_is.clone()
+            let dir = dir_name(where_is)
+            let near = "${if dir == "" { "." } else { dir }}/${base_name(where_is).replace("ffmpeg", "ffprobe")}"
+            if near != where_is && (std.sys.Fs.exists(near) ?? false) { ffprobe = near }
+        }
+    }
+    let says = try_version(ffmpeg, "-version")
+    if says == "" { return .None }
+    if try_version(ffprobe, "-version") == "" { ffprobe = "" }
+    .Some(Tools { net: n.clone(), ffmpeg, ffprobe, fdk: says.contains("--enable-libfdk-aac"), extra: tool_args(o.all("ppa"))? })
+}
+pub fn no_ffmpeg(what: str) -> Oops { oops("$what needs ffmpeg. Install it, or say where it is with --ffmpeg-location") }
+
+/// What the person wants added at one place on the command line of step `who`.
+priv fn Tools.wish(t: Tools, who: str, exe: str, ends: [str]) -> Vec<str> {
+    for e in ends {
+        if t.extra.lookup("$who+$exe$e") is .Some(x) { return x }
+        if e == "" {
+            let both: Vec<str> = t.extra.lookup(who) ?? []
+            both.append_move(t.extra.lookup(exe) ?? [])
+            if both.len() > 0 { return both }
+            return t.extra.lookup("default") ?? []
+        }
+    }
+    []
+}
+pub fn Tools.wish_for(t: Tools, who: str, exe: str) -> Vec<str> { t.wish(who, exe, [""]) }
+
+/// Everything ffmpeg can copy, minus the data tracks it can't.
+pub fn copy_opts(copy: bool, ext: str) -> Vec<str> {
+    let o: Vec<str> = ["-map", "0", "-dn", "-ignore_unknown"]
+    if copy { o.push("-c"); o.push("copy") }
+    if ext == "mp4" || ext == "mov" || ext == "m4a" { o.push("-c:s"); o.push("mov_text") }
+    o
+}
+/// `file:` keeps ffmpeg from reading a colon as a protocol or a dash as an option.
+pub fn file_arg(path: str) -> str { if path == "-" || path.starts_with("http://") || path.starts_with("https://") { path.clone() } else { "file:$path" } }
+
+pub fn set_mtime(path: str, t: std.time.Timestamp) needs { std.sys.Fs } {
+    std.sys.Fs.set_times(path, std.sys.FileTime.At { value: t }, std.sys.FileTime.At { value: t }) catch { std.sys.IoError { .. } => () }
+}
+pub fn mtime_of(path: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.modified)
+}
+
+/// Runs ffmpeg from `ins` to `outs`. The results keep the oldest input's date.
+pub fn Tools.run(t: Tools, who: str, ins: Vec<Leg>, outs: Vec<Leg>) needs { std.sys.Host } fails { Oops } {
+    let cmd = std.sys.command(t.ffmpeg)
+    for a in ["-nostdin", "-y", "-loglevel", "repeat+info"] { std.sys.arg(mut cmd, a) }
+    let oldest: Option<std.time.Timestamp> = .None
+    for i in 0..ins.len() {
+        if mtime_of(ins[i].path) is .Some(m) { if oldest is .Some(o) { if m.ns < o.ns { oldest = .Some(m) } } else { oldest = .Some(m) } }
+        for a in ins[i].opts { std.sys.arg(mut cmd, a) }
+        for a in t.wish(who, "ffmpeg", ["_i${i + 1}", "_i"]) { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, "-i")
+        std.sys.arg(mut cmd, file_arg(ins[i].path))
+    }
+    for i in 0..outs.len() {
+        for a in outs[i].opts { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, "-movflags")
+        std.sys.arg(mut cmd, "+faststart")
+        let ends: Vec<str> = ["_o${i + 1}", "_o"]
+        if i == 0 { ends.push("") }
+        for a in t.wish(who, "ffmpeg", ends.view_of()) { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, file_arg(outs[i].path))
+    }
+    let words: Vec<str> = cmd.args.map { a => shell_quote(a) }
+    t.net.debug("${t.ffmpeg} ${std.text.join(words, " ")}")
+    let r = run_tool(cmd)?
+    if !went_well(r) {
+        for o in outs { if o.path != "-" { std.sys.Fs.remove(o.path) catch { std.sys.IoError { .. } => () } } }
+        t.net.debug(r.stderr)
+        let lines = r.stderr.trim().split("\n")
+        let why = lines[lines.len() - 1].trim()
+        if !(r.status is .Code { .. }) {
+            // The usual cause: fully static builds can't look up host names.
+            why = "it crashed${if ins.any({ x => x.path.starts_with("http") }) { ". Some static builds of ffmpeg can't open web addresses; try your system's own package" } else { "" }}"
+        }
+        fail oops("ffmpeg failed: $why")
+    }
+    if oldest is .Some(m) { for o in outs { if o.path != "-" { set_mtime(o.path, m) } } }
+}
+pub fn Tools.one(t: Tools, who: str, from: str, to: str, opts: Vec<str>) needs { std.sys.Host } fails { Oops } {
+    t.run(who, [Leg { path: from.clone() }], [Leg { path: to.clone(), opts: opts.clone() }])?
+}
+pub fn disk(e: std.sys.IoError) -> Oops { oops("disk trouble: $e") }
+pub fn put_over(from: str, to: str) needs { std.sys.Fs } fails { Oops } { std.sys.Fs.rename(from, to) catch { e => fail disk(e) } }
+pub fn have(path: str) -> bool needs { std.sys.Fs } { path != "" && (std.sys.Fs.exists(path) ?? false) }
+
+/// Rewrites `path` in place.
+pub fn Tools.redo(t: Tools, who: str, path: str, opts: Vec<str>) needs { std.sys.Host } fails { Oops } {
+    let temp = middle_ext(path, "temp")
+    t.one(who, path, temp, opts)?
+    put_over(temp, path)?
+}
+
+/// What ffprobe knows about a file, as JSON.
+pub fn Tools.probe(t: Tools, path: str) -> std.json.Value needs { std.sys.Host } fails { Oops } {
+    if t.ffprobe == "" { fail oops("this needs ffprobe, which normally comes with ffmpeg") }
+    let cmd = std.sys.command(t.ffprobe)
+    for a in ["-hide_banner", "-show_format", "-show_streams", "-print_format", "json"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, file_arg(path))
+    let r = run_tool(cmd)?
+    std.json.Value.parse(r.stdout) catch { _ => fail oops("ffprobe can't read ${base_name(path)}") }
+}
+/// The codec of the first audio track, or `""`.
+pub fn Tools.audio_codec(t: Tools, path: str) -> str needs { std.sys.Host } fails { Oops } {
+    if t.ffprobe != "" {
+        for s in all_at(t.probe(path)?, "streams.*") { if jstr(s, "codec_type") == "audio" { return jstr(s, "codec_name") } }
+        return ""
+    }
+    let cmd = std.sys.command(t.ffmpeg)
+    for a in ["-nostdin", "-i"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, file_arg(path))
+    let r = run_tool(cmd)?
+    rx_first("Stream\\s*#[0-9]+:[0-9]+(?:\\[0x[0-9a-f]+\\])?(?:\\([a-z]{3}\\))?:\\s*Audio:\\s*([0-9a-z]+)", r.stderr)
+}
+/// How long a file really is.
+pub fn Tools.length(t: Tools, path: str) -> f64 needs { std.sys.Host } fails { Oops } {
+    let s = number(jstr(t.probe(path)?, "format.duration")) ?? 0.0
+    if s <= 0.0 { fail oops("can't tell how long ${base_name(path)} is") }
+    s
+}
+/// The index of the first stream where `key` is `value`, and how many streams there are.
+pub fn Tools.stream_with(t: Tools, path: str, key: str, value: str) -> (Option<u64>, u64) needs { std.sys.Host } fails { Oops } {
+    // Data streams are never copied along, so they don't count.
+    let all: Vec<std.json.Value> = all_at(t.probe(path)?, "streams.*").filter({ s => jstr(s, "codec_type") != "data" }).map { s => s.clone() }
+    for i in 0..all.len() {
+        for x in all_at(all[i], key) { if show_value(x) == value { return (.Some(i), all.len()) } }
+    }
+    (.None, all.len())
+}
+
+/// The part of a file between two times; `None` is its very start or end.
+pub struct Span { file: str, from: Option<f64> = .None, to: Option<f64> = .None }
+
+/// Joins files with the same kinds of streams end to end, without re-encoding.
+pub fn Tools.concat(t: Tools, who: str, spans: Vec<Span>, out: str) needs { std.sys.Host } fails { Oops } {
+    let list = "ffconcat version 1.0\n"
+    for s in spans {
+        // The list's folder is the base for relative names, so say where the file is in full.
+        let full = std.sys.Fs.resolve(s.file) catch { e => fail disk(e) }
+        list.push("file 'file:${full.replace("'", "'\\''")}'\n")
+        if s.from is .Some(x) { list.push("inpoint ${fixed(x, 6)}\n") }
+        if s.to is .Some(x) { list.push("outpoint ${fixed(x, 6)}\n") }
+    }
+    let path = "$out.concat"
+    std.sys.Fs.write(path, std.bytes.of_str(list)) catch { e => fail disk(e) }
+    defer std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    t.run(who, [Leg { path: path.clone(), opts: ["-hide_banner", "-f", "concat", "-safe", "0"] }], [Leg { path: out.clone(), opts: copy_opts(true, split_ext(out).1) }])?
+}
+
+/// Re-encodes a file so that it can be cut exactly at `times`. Returns the new file.
+pub fn Tools.keyframes(t: Tools, who: str, path: str, times: Vec<f64>) -> str needs { std.sys.Host } fails { Oops } {
+    let texts: Vec<str> = []
+    for x in times { let s = fixed(x, 6); if x > 0.0 && !texts.contains(s) { texts.push(s) } }
+    let out = middle_ext(path, "keyframes.temp")
+    t.net.say("Re-encoding ${base_name(path)} so it can be cut exactly")
+    let opts = copy_opts(false, split_ext(path).1)
+    opts.push("-force_key_frames")
+    opts.push(std.text.join(texts, ","))
+    t.one(who, path, out, opts)?
+    out
+}
+
+/// Turns `mkv`, or `aac>m4a/mov>mp4/mkv`, into the target for `from`; else why it needs none.
+pub fn target_of(from: str, spec: str) -> (str, str) {
+    for pair in std.text.ascii_lower_str(spec.replace(" ", "")).split("/") {
+        let kv = pair.split(">")
+        if kv.len() == 1 || kv[0] == from {
+            let to = kv[kv.len() - 1].clone()
+            return if to == from { ("", "it's already $from") } else { (to, "") }
+        }
+    }
+    ("", "there is no rule for $from")
+}
+/// Fails unless every target in `spec` is one of `known`.
+pub fn check_mapping(flag: str, spec: str, known: str) fails { Oops } {
+    for pair in std.text.ascii_lower_str(spec.replace(" ", "")).split("/") {
+        let kv = pair.split(">")
+        if kv.len() > 2 || !known.contains(" ${kv[kv.len() - 1]} ") { fail oops("$flag doesn't know \"${kv[kv.len() - 1]}\". It takes:$known") }
+    }
+}

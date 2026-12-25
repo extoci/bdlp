@@ -1,0 +1,535 @@
+/// One YouTube video: its players, formats, subtitles and everything known about it.
+namespace bdlp
+
+/// What an extractor found: a video, a list of videos (`feed`), or somewhere else to look (`url`).
+pub struct Found {
+    info: Info,
+    feed: Option<Feed> = .None,
+    /// For comments and the watch history.
+    cfg: std.json.Value = .Null, section: std.json.Value = .Null, stats: Vec<str> = [],
+}
+
+/// One client's answer to "may I play this?".
+pub struct Answer { v: std.json.Value, client: str, player: str, token: bool, ready: i64 }
+
+/// Everything fetched to look at one video.
+pub struct Seen { id: str, html: str, cfg: std.json.Value, data: std.json.Value, premium: bool, answers: Vec<Answer> }
+
+/// The first thing any of the players says at `path`.
+pub fn Seen.said(s: Seen, path: str) -> Option<std.json.Value> {
+    for a in s.answers { if first_at(a.v, path) is .Some(v) { return .Some(v) } }
+    .None
+}
+pub fn Seen.word(s: Seen, path: str) -> str { let v = s.said(path) ?? return ""; words(v) }
+pub fn Seen.flag(s: Seen, path: str) -> Option<bool> { let v = s.said(path) ?? return .None; v.as_bool() }
+
+priv fn quality_rank(q: str) -> f64 {
+    let names = QUALITIES.split(" ")
+    for i in 0..names.len() { if names[i] == q { return i.to_f64() } }
+    -1.0
+}
+
+priv const FORMAT_ROWS: str = "streamingData.formats.* streamingData.adaptiveFormats.*"
+priv const QUALITIES: str = "tiny audio_quality_ultralow audio_quality_low audio_quality_medium audio_quality_high small medium large hd720 hd1080 hd1440 hd2160 hd2880 highres"
+
+/// The clients to ask, in order.
+priv fn Tube.wanted(mut t: Tube, url: str, premium: bool) -> Vec<str> needs { std.sys.Host } fails { Oops } {
+    let js = t.runtime()? is .Some(_)
+    let usual: Vec<str> = if t.authed || premium { ["tv_downgraded", "web"] } else if js { ["tv_samsung", "visionos"] } else { ["visionos"] }
+    let asked: Vec<str> = []
+    let not: Vec<str> = []
+    for raw in t.args.lookup("player_client") ?? [] {
+        let c = std.text.ascii_lower_str(raw)
+        if c == "default" { asked.append_move(usual.clone()) }
+        else if c == "all" { asked.append_move(client_names()) }
+        else if c.starts_with("-") { not.push(cut(c, 1, c.len())) }
+        else if client(c) is .Some(_) { asked.push(c) }
+        else if c != "" { t.net.warn("no such YouTube client: $c") }
+    }
+    if asked.len() == 0 && not.len() == 0 && !js && !t.authed {
+        t.net.warn("without its built-in engine, or bun, deno or node, bdlp can't run YouTube's scripts, so some formats are missing")
+    }
+    if asked.len() == 0 { asked = usual }
+    if t.authed && host(url) == "music.youtube.com" { asked.push("web_music") }
+    let out: Vec<str> = []
+    for c in asked {
+        if not.contains(c) || out.contains(c) { continue }
+        if t.authed && !(client(c) ?? continue).cookies { t.net.warn("skipping the client $c: it doesn't take logins"); continue }
+        out.push(c.clone())
+    }
+    if out.len() == 0 { fail oops("no YouTube clients left to ask; check player_client") }
+    out
+}
+
+/// Seconds since 1970 when the ads would be over and the links start working.
+priv fn ready_at(v: std.json.Value, now: i64) -> i64 {
+    let ads: Vec<std.json.Value> = []
+    for p in all_at(v, "adPlacements.*.adPlacementRenderer") {
+        if jstr(p, "config.adPlacementConfig.kind") == "AD_PLACEMENT_KIND_START" { ads.append_move(all_at(p, "renderer.instreamVideoAdRenderer")) }
+    }
+    for s in all_at(v, "adSlots.*.adSlotRenderer") {
+        if jstr(s, "adSlotMetadata.triggerEvent") != "SLOT_TRIGGER_EVENT_BEFORE_CONTENT" { continue }
+        let base = "fulfillmentContent.fulfilledLayout.playerBytesAdLayoutRenderer.renderingContent"
+        ads.append_move(all_at(s, "$base.instreamVideoAdRenderer"))
+        ads.append_move(all_at(s, "$base.playerBytesSequentialLayoutRenderer.sequentialLayouts.*.playerBytesAdLayoutRenderer.renderingContent.instreamVideoAdRenderer"))
+    }
+    let wait: f64 = 0.0
+    for a in ads {
+        if jat(a, "skipOffsetMilliseconds") is .Some(_) { wait = wait + jnum(a, "skipOffsetMilliseconds").to_f64() / 1000.0 }
+        else { wait = wait + (number(param(jstr(a, "playerVars"), "length_seconds")) ?? 0.0) }
+    }
+    if wait > 0.0 { now + 1 + wait.ceil().to_i64() } else { now }
+}
+
+priv fn age_gated(v: std.json.Value) -> bool {
+    if jat(v, "playabilityStatus.desktopLegacyAgeGateReason") is .Some(_) { return true }
+    let said = std.text.ascii_lower_str("${jstr(v, "playabilityStatus.status")} ${jstr(v, "playabilityStatus.reason")}")
+    ["confirm your age", "age-restricted", "inappropriate", "age_verification_required", "age_check_required"].any({ w => said.contains(w) })
+}
+
+/// Loads the watch page and asks the players.
+pub fn Tube.look(mut t: Tube, url: str, id: str) -> Seen needs { std.sys.Host } fails { Oops } {
+    let .Some(web) = client("web") else { fail oops("no web client") }
+    let html = ""
+    if !t.has_arg("player_skip", "webpage") {
+        let u = "https://www.youtube.com/watch?v=$id&bpctr=9999999999&has_verified=1"
+        if t.arg("player_params") != "" { u.push("&pp=${percent(t.arg("player_params"))}") }
+        html = t.page(u, web) catch { Oops { msg, stop, .. } => {
+            if stop { fail Oops { msg, stop } }
+            t.net.warn("can't load the video's page: $msg")
+            ""
+        } }
+    }
+    let cfg = settings(html)
+    let who = Badge {}
+    t.learn(mut who, cfg)
+    let first = object_after(html, "ytInitialPlayerResponse") ?? std.json.Value.Null
+    let data: std.json.Value = .Null
+    if !t.has_arg("webpage_skip", "initial_data") { data = object_after(html, "ytInitialData") ?? .Null }
+    if jat(data, "contents") is .None { data = .Null }
+    if data.is_null() && !t.has_arg("player_skip", "initial_data") {
+        let ask = Info.new()
+        ask.put("videoId", vstr(id))
+        ask.put("contentCheckOk", vbool(true))
+        ask.put("racyCheckOk", vbool(true))
+        data = t.call("next", ask, web, cfg, who, "contents") catch { Oops { msg, stop, .. } => {
+            if stop { fail Oops { msg, stop } }
+            t.net.warn("can't load the video's description page: $msg")
+            .Null
+        } }
+    }
+    let logo = "topbar.desktopTopbarRenderer.logo.topbarLogoRenderer"
+    let premium = t.authed && (jstr(data, "$logo.iconImage.iconType") == "YOUTUBE_PREMIUM_LOGO" || std.text.ascii_lower_str(words_at(data, "$logo.tooltipText")).contains("premium"))
+    let answers: Vec<Answer> = []
+    if jstr(first, "videoDetails.videoId") == id {
+        // Only this one has some of the details, so it's kept even if nobody asked for its formats.
+        let i = Info.from(first)
+        i.drop("streamingData")
+        answers.push(Answer { v: i.value(), client: "", player: "", token: false, ready: 0 })
+    }
+    t.learn(mut who, first)
+    let queue = t.wanted(url, premium)?
+    let js = t.runtime()? is .Some(_)
+    let no_js = t.has_arg("player_skip", "js")
+    let not: Vec<str> = (t.args.lookup("player_client") ?? []).filter({ c => c.starts_with("-") }).map { c => cut(c, 1, c.len()) }
+    let wrong = ""
+    let last = ""
+    let at: u64 = 0
+    while at < queue.len() {
+        let name = queue[at].clone()
+        at = at + 1
+        let .Some(c) = client(name) else { continue }
+        let own: std.json.Value = if name == "web" && !cfg.is_null() { cfg.clone() } else if t.has_arg("player_skip", "configs") { .Null } else { t.config(c, id)? }
+        let player = ""
+        if c.js && !no_js {
+            let found = player_in(own)
+            if found == "" { found = player_in(cfg) }
+            player = t.player_url(c, found)?
+        }
+        if c.bare { own = .Null }
+        t.learn(mut who, own)
+        let v: std.json.Value = if name == "web" && t.has_arg("webpage_client", "web") && jstr(first, "videoDetails.videoId") == id { first.clone() } else { .Null }
+        let token = t.token(c, "player")
+        if v.is_null() {
+            let ask = Info.new()
+            ask.put("videoId", vstr(id))
+            ask.text("params", t.arg("player_params"))
+            if token != "" { let d = Info.new(); d.put("poToken", vstr(token)); ask.put("serviceIntegrityDimensions", d.value()) }
+            let how = Info.new()
+            how.put("html5Preference", vstr("HTML5_PREF_WANTS"))
+            if player != "" {
+                let sts = t.stamp(player) catch { Oops { msg, stop, .. } => { if stop { fail Oops { msg, stop } }; t.net.warn("can't read the player script: $msg"); 0 } }
+                how.count("signatureTimestamp", sts)
+            }
+            if name == "web_embedded" { how.text("encryptedHostFlags", str_at(own, "WEB_PLAYER_CONTEXT_CONFIGS.WEB_PLAYER_CONTEXT_CONFIG_ID_EMBEDDED_PLAYER.encryptedHostFlags")) }
+            let play = Info.new()
+            play.put("contentPlaybackContext", how.value())
+            if c.ads && t.arg("use_ad_playback_context") != "" && t.arg("use_ad_playback_context") != "false" {
+                let ad = Info.new()
+                ad.put("pyv", vbool(true))
+                play.put("adPlaybackContext", ad.value())
+            }
+            ask.put("playbackContext", play.value())
+            ask.put("contentCheckOk", vbool(true))
+            ask.put("racyCheckOk", vbool(true))
+            v = t.call("player", ask, c, own, who, "") catch { Oops { msg, stop, .. } => {
+                if stop { fail Oops { msg, stop } }
+                t.net.warn("$id: client $name: $msg")
+                last = msg
+                continue
+            } }
+        }
+        t.learn(mut who, v)
+        let got = jstr(v, "videoDetails.videoId")
+        // An answer without details is a refusal, and its reason is worth having.
+        if got != "" && got != id { wrong = got; continue }
+        let status = jstr(v, "playabilityStatus.status")
+        let reason = jstr(v, "playabilityStatus.reason")
+        if status != "OK" { t.net.debug("$id: $name says $status: $reason") }
+        let more: Vec<str> = []
+        let live = jat(v, "videoDetails.isLive") is .Some(l) && (l.as_bool() ?? false)
+        if live || answers.any({ a => (jat(a.v, "videoDetails.isLive") ?? std.json.Value.Null).as_bool() ?? false }) {
+            if !t.authed { more.push("android") } else if js { more.push("mweb") }
+        }
+        if (name == "android_vr" || name == "visionos") && (status == "UNPLAYABLE" || status == "ERROR") && html.contains("made for kids") {
+            more.push("ios_producer")
+            if js { more.push("web_embedded") }
+        }
+        let gated = age_gated(v)
+        if status == "LOGIN_REQUIRED" && reason == "Please sign in" && !c.login_only {
+            if js { more.push("web_embedded") }
+            t.net.warn("$id: YouTube asked the client $name to sign in; some formats may be missing without -b BROWSER")
+        }
+        if gated && name != "web_embedded" { more.push("web_embedded") }
+        if gated && !t.authed { t.net.debug("$id is age-restricted; some formats may be missing without a login") }
+        if t.authed && (gated || (name == "web_embedded" && status == "UNPLAYABLE")) {
+            t.net.warn("$id is age-restricted, and YouTube wants this account's age verified; some formats may be missing")
+            more.push("web_creator")
+        }
+        for m in more { if !queue.contains(m) && !not.contains(m) { queue.push(m.clone()) } }
+        answers.push(Answer { v, client: name, player, token: token != "", ready: ready_at(v, now_secs()) })
+    }
+    if answers.len() == 0 {
+        fail oops(if wrong != "" { "YouTube answered with a different video ($wrong) than asked. It may be blocking your address" } else if last != "" { last } else { "YouTube's players gave no answer" })
+    }
+    Seen { id: id.clone(), html, cfg, data, premium, answers }
+}
+
+/// `not_live`, `is_live`, `is_upcoming`, `was_live`, `post_live`, or `""` if nobody says.
+pub fn Seen.live(s: Seen) -> str {
+    let live = s.flag("videoDetails.isLive")
+    if live is .None { live = s.flag("microformat.playerMicroformatRenderer.liveBroadcastDetails.isLiveNow") }
+    let ever = s.flag("videoDetails.isLiveContent")
+    if s.flag("videoDetails.isPostLiveDvr") ?? false { "post_live" }
+    else if live ?? false { "is_live" }
+    else if s.flag("videoDetails.isUpcoming") ?? false { "is_upcoming" }
+    else if ever ?? false { "was_live" }
+    else if live is .Some(_) || ever is .Some(_) { "not_live" }
+    else { "" }
+}
+
+/// The language of a format's sound, and how much it's wanted.
+priv fn tongue(f: std.json.Value) -> (str, i64) {
+    let name = std.text.ascii_lower_str(jstr(f, "audioTrack.displayName"))
+    let code = jstr(f, "audioTrack.id").split(".")[0].clone()
+    if name.contains("descriptive") { return (if code == "" { "desc" } else { "$code-desc" }, -10) }
+    if name.contains("original") { return (code, 10) }
+    if (jat(f, "audioTrack.audioIsDefault") ?? std.json.Value.Null).as_bool() ?? false { return (code, 5) }
+    (code, -1)
+}
+
+pub fn vsigned(n: i64) -> std.json.Value { vnum(n.to_f64()) }
+
+priv fn mime_ext(mime: str) -> str {
+    let kind = mime.split(";")[0].trim()
+    match kind {
+        "audio/mp4" => "m4a", "video/3gpp" => "3gp", "video/mp4" => "mp4", "video/x-flv" => "flv"
+        "audio/webm" | "video/webm" => "webm"
+        _ => if kind.contains("/") { kind.split("/")[1].clone() } else { "mp4" }
+    }
+}
+
+priv fn note_more(mut f: Info, more: str, sep: str) {
+    if more != "" { let n = f.str("format_note"); f.put("format_note", vstr(if n == "" { more.clone() } else { "$n$sep$more" })) }
+}
+
+priv fn manifest_n(url: str) -> str { rx_first("/n/([^/]+)/", bare(url)) }
+
+/// Every format the players offer, with working links.
+pub fn Tube.formats(mut t: Tube, s: Seen, status: str, duration: f64) -> (Vec<Info>, Info) needs { std.sys.Host } fails { Oops } {
+    let out: Vec<Info> = []
+    let subs = Info.new()
+    let kinds = t.args.lookup("formats") ?? []
+    let broken_too = kinds.contains("incomplete")
+    let twins = kinds.contains("duplicate") || t.arg("include_duplicate_formats") != ""
+    let no_js = t.has_arg("player_skip", "js")
+    let from_start = status == "post_live" || (status == "is_live" && t.opts.has("from_start"))
+    // Puzzles are solved in one go, because starting the JavaScript engine is the slow part.
+    let players: Vec<str> = []
+    for a in s.answers { if a.player != "" && !players.contains(a.player) { players.push(a.player.clone()) } }
+    for p in players {
+        let ns: Vec<str> = []
+        let sigs: Vec<u64> = []
+        for a in s.answers {
+            if a.player != p { continue }
+            for path in FORMAT_ROWS.split(" ") {
+                for f in all_at(a.v, path) {
+                    let u = jstr(f, "url")
+                    if u == "" {
+                        let sc = jstr(f, "signatureCipher")
+                        u = param(sc, "url")
+                        let sig = param(sc, "s")
+                        if sig != "" && !sigs.contains(sig.len()) { sigs.push(sig.len()) }
+                    }
+                    let n = param(u, "n")
+                    if n != "" && !ns.contains(n) { ns.push(n) }
+                }
+            }
+            for k in ["hlsManifestUrl", "dashManifestUrl"] {
+                let n = manifest_n(jstr(a.v, "streamingData.$k"))
+                if n != "" && !ns.contains(n) { ns.push(n) }
+            }
+        }
+        if no_js || (ns.len() == 0 && sigs.len() == 0) { continue }
+        t.solve(p, ns, sigs) catch { Oops { msg, stop, .. } => {
+            if stop { fail Oops { msg, stop } }
+            t.net.warn("$msg; some formats will be missing")
+        } }
+        for n in ns { if t.n_of(p, n) == "" { t.net.warn("a puzzle in YouTube's player stayed unsolved; some formats will be missing"); break } }
+    }
+    let seen_streams: Set<str> = Set.new()
+    // Which protocol and language of an itag there is already.
+    let had: Map<str, Vec<str>> = Map.new()
+    let by_itag: Map<str, str> = Map.new()
+    let by_height: Vec<(u64, str)> = [(0, "")]
+    let original = ""
+    let main = ""
+    let told: Set<str> = Set.new()
+    for a in s.answers {
+        if a.client == "" || jat(a.v, "streamingData") is .None { continue }
+        let .Some(c) = client(a.client) else { continue }
+        let pot = t.token(c, "gvs")
+        let strict = match c.proof { "web" => !s.premium, "app" => !a.token, "apphls" => !a.token, "always" => true, _ => false }
+        let tag = if t.net.verbose || twins { a.client.clone() } else { "" }
+        for path in FORMAT_ROWS.split(" ") {
+            for f in all_at(a.v, path) {
+                let itag = if jnum(f, "itag") > 0 { "${jnum(f, "itag")}" } else { "" }
+                let target = jnum(f, "targetDurationSec")
+                if target > 0 && !broken_too && !from_start { continue }
+                let drm = (jat(f, "drmFamilies") ?? std.json.Value.Null).len() > 0
+                if jstr(f, "type") == "FORMAT_STREAM_TYPE_OTF" && !drm { continue }
+                let drc = (jat(f, "isDrc") ?? std.json.Value.Null).as_bool() ?? false
+                let stream = "$itag ${jstr(f, "audioTrack.id")} $drc"
+                if !twins && seen_streams.contains(stream) { continue }
+                let lang = tongue(f)
+                if lang.1 == 10 && original == "" { original = lang.0.clone() }
+                if lang.1 == 5 && main == "" { main = lang.0.clone() }
+                let u = jstr(f, "url")
+                let sc = ""
+                if u == "" {
+                    sc = jstr(f, "signatureCipher")
+                    u = param(sc, "url")
+                    if u == "" {
+                        if !told.contains(a.client) { told.insert(a.client.clone()); t.net.debug("${a.client} sent formats without links") }
+                        continue
+                    }
+                }
+                let quality = jstr(f, "quality")
+                if quality == "tiny" || quality == "" { let q = std.text.ascii_lower_str(jstr(f, "audioQuality")); if q != "" { quality = q } }
+                if itag == "17" { quality = "tiny" }
+                let height = jnum(f, "height")
+                if quality != "" {
+                    by_itag.insert(itag.clone(), quality.clone())
+                    if height > 0 { by_height.push((height, quality.clone())) }
+                }
+                let no_pot = strict && pot == "" && itag != "18"
+                if no_pot && !kinds.contains("missing_pot") {
+                    if !told.contains("${a.client} pot") { told.insert("${a.client} pot"); t.net.debug("${a.client}: its https formats need a proof-of-origin token (--extractor-args \"youtube:po_token=${a.client}.gvs+TOKEN\"); skipping them") }
+                    continue
+                }
+                let rate = jnum(f, "averageBitrate")
+                if rate == 0 { rate = jnum(f, "bitrate") }
+                let tbr = rate.to_f64() / 1000.0
+                let secs = jnum(f, "approxDurationMs").to_f64() / 1000.0
+                let damaged = secs > 0.0 && duration > 0.0 && secs < (duration / 2.0).floor()
+                let sr = param(param(u, "xtags").replace(":", "&"), "sr") == "1" || unpercent(query(u, "xtags")).contains("sr=1")
+                let label = jstr(f, "qualityLabel")
+                if label == "" { label = quality.replace("audio_quality_", "") }
+                let shape = std.text.ascii_lower_str(jstr(f, "projectionType").replace("RECTANGULAR", ""))
+                let space = std.text.ascii_lower_str(jstr(f, "spatialAudioType").replace("SPATIAL_AUDIO_TYPE_", ""))
+                let track = jstr(f, "audioTrack.displayName")
+                if (jat(f, "audioTrack.audioIsDefault") ?? std.json.Value.Null).as_bool() ?? false { track = "$track (default)" }
+                let o = Info.new()
+                for part in [track, label.clone(), if drc { "DRC" } else { "" }, if sr { "AI-upscaled" } else { "" }, shape, space, if damaged { "DAMAGED" } else { "" }, if no_pot { "MISSING POT" } else { "" }, tag.clone()] { note_more(mut o, part.trim(), ", ") }
+                o.put("format_id", vstr("$itag${if drc { "-drc" } else if sr { "-sr" } else { "" }}"))
+                o.count("asr", jnum(f, "audioSampleRate"))
+                o.count("filesize", jnum(f, "contentLength"))
+                o.put("source_preference", vsigned((if itag == "22" { -5 } else { -1 }) + (if label.contains("Premium") { 100 } else { 0 })))
+                if jnum(f, "fps") > 1 { o.put("fps", vint(jnum(f, "fps"))) }
+                o.count("audio_channels", jnum(f, "audioChannels"))
+                o.count("height", height)
+                o.count("width", jnum(f, "width"))
+                o.put("quality", vnum(quality_rank(quality) - (if drc { 0.5 } else { 0.0 })))
+                o.put("has_drm", vbool(drm))
+                if tbr > 0.0 { o.put("tbr", vnum(tbr)) }
+                if tbr > 0.0 && secs > 0.0 { o.put("filesize_approx", vint((secs * tbr * 125.0).to_u64())) }
+                o.text("language", lang.0)
+                o.put("language_preference", vsigned(lang.1))
+                if damaged { o.put("preference", vsigned(-10)) } else if itag == "17" { o.put("preference", vsigned(-2)) }
+                let mime = jstr(f, "mimeType")
+                o.put("ext", vstr(mime_ext(mime)))
+                put_codecs(mut o, between(mime, "codecs=\"", "\"") ?? "")
+                if o.str("vcodec") == "none" || o.str("acodec") == "none" { o.put("container", vstr("${o.str("ext")}_dash")) }
+                if sc != "" {
+                    let sig = t.sig_of(a.player, param(sc, "s"))
+                    if sig == "" { continue }
+                    let key = param(sc, "sp")
+                    u.push("&${if key == "" { "signature" } else { key }}=${percent(sig)}")
+                }
+                let n = param(u, "n")
+                if n != "" {
+                    let solved = t.n_of(a.player, n)
+                    if solved == "" { continue }
+                    u = with_param(u, "n", solved)
+                }
+                if pot != "" { u = with_param(u, "pot", pot) }
+                o.put("url", vstr(u))
+                if itag != "" {
+                    seen_streams.insert(stream)
+                    let seen_as = had.lookup(itag) ?? []
+                    seen_as.push("https ${lang.0}")
+                    had.insert(itag.clone(), seen_as)
+                }
+                if status != "is_live" && status != "post_live" { o.put("available_at", vsigned(a.ready)) }
+                if c.who.str("userAgent") != "" { let h = Info.new(); h.put("User-Agent", vstr(c.who.str("userAgent"))); o.put("http_headers", h.value()) }
+                if target > 0 && from_start {
+                    o.put("is_from_start", vbool(true))
+                    o.put("target_duration", vint(target))
+                    o.put("_itag", vstr(itag))
+                    o.put("_client", vstr(a.client))
+                    o.put("protocol", vstr("http_dash_segments_generator"))
+                    o.drop("filesize")
+                }
+                if kinds.contains("dashy") && !from_start { o.put("protocol", vstr("http_dash_segments")) }
+                out.push(o)
+            }
+        }
+        for kind in ["hls", "dash"] {
+            if t.has_arg("skip", kind) { continue }
+            if kind == "hls" && from_start && !broken_too { continue }
+            if kind == "dash" && !broken_too && (status == "is_live" || (status == "post_live" && duration > 7200.0)) { continue }
+            if kind == "dash" && t.opts.has("no_dash") { continue }
+            let u = jstr(a.v, "streamingData.${kind}ManifestUrl")
+            if u == "" { continue }
+            let n = manifest_n(u)
+            if n != "" && !no_js {
+                let solved = t.n_of(a.player, n)
+                if solved == "" { continue }
+                u = u.replace("/n/$n", "/n/$solved")
+            } else if n != "" { continue }
+            let need = strict && (match c.proof { "web" => kind == "dash", "app" => kind == "dash", "apphls" => kind == "hls", "always" => kind == "dash", _ => false })
+            if need && pot == "" && !kinds.contains("missing_pot") {
+                t.net.debug("${a.client}: its $kind formats need a proof-of-origin token; skipping them")
+                continue
+            }
+            if pot != "" {
+                let tail = rx_first("(/(?:file|playlist)/index\\.m3u8)$", bare(u))
+                let q = cut(u, bare(u).len(), u.len())
+                let stem = cut(u, 0, bare(u).len() - tail.len())
+                if stem.ends_with("/") { stem = cut(stem, 0, stem.len() - 1) }
+                u = "$stem/pot/$pot$tail$q"
+            }
+            let anon = t.net.clone()
+            if !c.cookies { anon.jar = "" }
+            let hs: Vec<str> = if c.who.str("userAgent") != "" { ["User-Agent: ${c.who.str("userAgent")}"] } else { [] }
+            let got: (Vec<Info>, Vec<(str, str, str)>) = try {
+                let r = anon.get(u, hs.view_of())?
+                if kind == "hls" { hls_formats(r.text(), r.url)? } else { (dash_formats(r.text(), r.url)?, []) }
+            } catch { Oops { msg, stop, .. } => {
+                if stop { fail Oops { msg, stop } }
+                t.net.warn("can't read the $kind formats: $msg")
+                continue
+            } }
+            for sub in got.1 {
+                let one = Info.new()
+                one.put("ext", vstr("vtt"))
+                one.put("url", vstr(sub.1))
+                one.put("protocol", vstr("m3u8_native"))
+                one.text("name", sub.2)
+                if !subs.has(sub.0) { subs.put(sub.0, vlist([one.value()])) }
+            }
+            for f in move got.0 {
+                let itag = if kind == "hls" { rx_first("/itag/([0-9]+)", f.str("url")) } else { f.str("format_id") }
+                let key = "$kind ${f.str("language")}"
+                let seen_as = had.lookup(itag) ?? []
+                if !twins && seen_as.contains(key) { continue }
+                seen_as.push(key)
+                if status != "is_live" && status != "post_live" { f.put("available_at", vsigned(a.ready)) }
+                let pref: i64 = f.num("source_preference").map_or(-1i64, { move x => x.to_i64() })
+                if kind == "hls" && status != "is_live" && (a.client == "web_safari" || a.client == "web_embedded") { pref = pref - 1 }
+                if need && pot == "" { note_more(mut f, "MISSING POT", " "); pref = pref - 20 }
+                if itag != "" { f.put("format_id", vstr(if twins || seen_as.any({ k => !k.starts_with("$kind ") }) { "$itag-$kind" } else { itag })) }
+                had.insert(itag.clone(), seen_as)
+                let lang = f.str("language")
+                if lang != "" && lang == original { note_more(mut f, "(original)", " "); f.put("language_preference", vint(10)) }
+                else if lang != "" && lang == main { note_more(mut f, "(default)", " "); f.put("language_preference", vint(5)) }
+                if itag == "616" || itag == "235" { note_more(mut f, "Premium", " "); pref = pref + 100 }
+                f.put("source_preference", vsigned(pref))
+                let q = quality_rank(by_itag.lookup(itag) ?? "")
+                if q < 0.0 && f.int("height") > 0 {
+                    // The quality of the nearest height with a known one.
+                    let h = f.int("height").to_i64()
+                    let best = by_height[0].clone()
+                    for b in by_height { if (b.0.to_i64() - h).abs() < (best.0.to_i64() - h).abs() { best = b.clone() } }
+                    q = quality_rank(best.1)
+                }
+                f.put("quality", vnum(q))
+                note_more(mut f, tag, ", ")
+                if (f.num("fps") ?? 2.0) <= 1.0 { f.drop("fps") }
+                if c.who.str("userAgent") != "" { let h = Info.new(); h.put("User-Agent", vstr(c.who.str("userAgent"))); f.put("http_headers", h.value()) }
+                if kind == "dash" { f.count("filesize", digits(rx_first("/clen/([0-9]+)", f.str("url"))) ?? 0) }
+                out.push(f)
+            }
+        }
+    }
+    if out.all({ f => f.on("has_drm") }) && out.len() > 0 { fail oops("every format of this video is DRM-protected, which bdlp can't download") }
+    (out.filter({ f => !f.on("has_drm") }), subs)
+}
+
+/// The preview pictures along the seek bar, as formats.
+pub fn storyboards(s: Seen, duration: f64) -> Vec<Info> {
+    let spec = s.word("storyboards.playerStoryboardSpecRenderer.spec").split("|")
+    let out: Vec<Info> = []
+    if spec.len() < 2 || duration <= 0.0 { return out }
+    let base = resolve("https://i.ytimg.com/", spec[0])
+    // The last ones are the biggest.
+    let levels = spec.len() - 1
+    for i in 0..levels {
+        let level = levels - 1 - i
+        let a = spec[level + 1].split("#")
+        if a.len() != 8 { continue }
+        let nums: Vec<u64> = a.map { x => digits(x) ?? 0 }
+        if nums[0] * nums[1] * nums[2] * nums[3] * nums[4] == 0 { continue }
+        let url = "${base.replace("$$L", "$level").replace("$$N", a[6])}&sigh=${a[7]}"
+        let per = nums[3] * nums[4]
+        let count = nums[2].to_f64() / per.to_f64()
+        let span = duration / count
+        let frags: Vec<std.json.Value> = []
+        for j in 0..count.ceil().to_u64() {
+            let f = Info.new()
+            f.put("url", vstr(url.replace("$$M", "$j")))
+            f.put("duration", vnum(span.min(duration - j.to_f64() * span)))
+            frags.push(f.value())
+        }
+        let f = Info.new()
+        for p in [("format_id", "sb$i"), ("format_note", "storyboard"), ("ext", "mhtml"), ("protocol", "mhtml"), ("acodec", "none"), ("vcodec", "none"), ("url", url)] { f.put(p.0, vstr(p.1)) }
+        f.put("width", vint(nums[0]))
+        f.put("height", vint(nums[1]))
+        f.put("fps", vnum(nums[2].to_f64() / duration))
+        f.put("rows", vint(nums[4]))
+        f.put("columns", vint(nums[3]))
+        f.put("fragments", vlist(frags))
+        out.push(f)
+    }
+    out
+}

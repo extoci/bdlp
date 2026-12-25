@@ -1,0 +1,232 @@
+/// Ordering formats from worst to best (`-S`).
+namespace bdlp
+
+// Best first. `_` stands for an unknown value and `-` for a missing one.
+priv const VCODECS: str = "av0?1 vp0?9\\.0?2 vp0?9 [hx]265|he?vc? [hx]264|avc vp0?8 mp4v|h263 theora _ - none"
+priv const ACODECS: str = "[af]lac wav|aiff opus vorbis|ogg aac mp?4a? mp3 ac-?4 e-?a?c-?3 ac-?3 dts _ - none"
+priv const RANGES: str = "dv (hdr)?12 (hdr)?10\\+ (hdr)?10 hlg _ sdr -"
+priv const PROTOCOLS: str = "(ht|f)tps (ht|f)tp$ m3u8.* .*dash websocket_frag rtmpe? _ ws|websocket f4"
+priv const VEXTS: str = "mp4 mov webm flv _ none"
+priv const VEXTS_FREE: str = "webm mp4 mov flv _ none"
+priv const AEXTS: str = "m4a aac mp3 ogg opus web[am] _ none"
+priv const AEXTS_FREE: str = "ogg opus web[am] mp3 m4a aac _ none"
+
+priv const DEFAULT_SORT: str = "hidden,aud_or_vid,hasvid,ie_pref,lang,quality,res,fps,hdr:12,vcodec,channels,acodec,size,br,asr,proto,ext,hasaud,source,id"
+
+priv enum How { Order, Rank, Flag, Number, Text, Bytes, Either }
+
+priv struct Rule {
+    name: str, how: How, reverse: bool, closest: bool,
+    limit: Option<f64>, limit_text: str,
+    field: str,
+    /// Stands in for a missing number.
+    missing: Option<f64>,
+    order: Vec<str>, tests: Vec<regex.Matcher>,
+}
+
+/// Where a format stands under one rule. Compared left to right.
+priv struct Mark { a: f64, b: f64, s: str, c: f64 }
+
+priv fn canonical(name: str) -> str {
+    match name {
+        "format_id" => "id", "preference" | "extractor" | "extractor_preference" => "ie_pref"
+        "language_preference" => "lang", "source_preference" => "source", "protocol" => "proto"
+        "filesize_approx" => "fs_approx", "audio_channels" => "channels", "dimension" | "resolution" => "res"
+        "extension" => "ext", "bitrate" => "br", "total_bitrate" => "tbr", "video_bitrate" => "vbr", "audio_bitrate" => "abr"
+        "framerate" => "fps", "filesize_estimate" => "size", "samplerate" => "asr", "video_ext" => "vext", "audio_ext" => "aext"
+        "video_codec" => "vcodec", "audio_codec" => "acodec", "video" | "has_video" => "hasvid", "audio" | "has_audio" => "hasaud"
+        _ => name.clone()
+    }
+}
+
+priv fn new_rule(name: str, reverse: bool, closest: bool, limit_text: Option<str>, free: bool) -> Rule fails { Oops } {
+    let how: How = match name {
+        "vcodec" | "acodec" | "hdr" | "proto" | "vext" | "aext" => .Order
+        "hidden" | "ie_pref" => .Rank, "hasvid" | "hasaud" => .Flag, "id" => .Text
+        "aud_or_vid" | "br" | "size" | "res" => .Either
+        "filesize" | "fs_approx" => .Bytes, _ => .Number
+    }
+    let field: str = match name {
+        "hdr" => "dynamic_range", "proto" => "protocol", "vext" => "video_ext", "aext" => "audio_ext"
+        "hidden" | "ie_pref" => "preference", "hasvid" => "vcodec", "hasaud" => "acodec", "lang" => "language_preference"
+        "fs_approx" => "filesize_approx", "id" => "format_id", "channels" => "audio_channels", "source" => "source_preference"
+        _ => name.clone()
+    }
+    let table: str = match name {
+        "vcodec" => VCODECS, "acodec" => ACODECS, "hdr" => RANGES, "proto" => PROTOCOLS
+        "vext" => if free { VEXTS_FREE } else { VEXTS }, "aext" => if free { AEXTS_FREE } else { AEXTS }
+        _ => ""
+    }
+    let r = Rule {
+        name: name.clone(), how, reverse, closest, limit: .None, limit_text: "", field,
+        missing: if name == "lang" || name == "quality" || name == "source" { .Some(-1.0) } else { .None },
+        order: if table == "" { [] } else { table.split(" ") }, tests: [],
+    }
+    for o in r.order { r.tests.push(rx("^(?:$o)")?) }
+    if limit_text is .Some(raw) {
+        let t = std.text.ascii_lower_str(raw)
+        r.limit_text = t.clone()
+        r.limit = if table != "" { .Some(place(r, .Some(t))) } else if name == "id" { .None } else if name == "size" || name == "filesize" || name == "fs_approx" { byte_count(t) } else { number(t) }
+        if r.limit is .None && name != "id" { fail oops("-S $name:$raw: \"$raw\" isn't a value $name can have") }
+        if name == "id" { r.closest = false }
+    }
+    r
+}
+
+/// The rank of a codec, protocol and so on: higher is better.
+priv fn place(r: Rule, v: Option<str>) -> f64 {
+    let n = r.order.len()
+    let unknown = r.order.find_index({ o => o == "_" }) ?? n + 1
+    let at = unknown
+    let .Some(s) = v else {
+        let none = r.order.find_index({ o => o == "-" }) ?? unknown
+        return n.to_f64() - none.to_f64()
+    }
+    let low = std.text.ascii_lower_str(s)
+    // The two extension lists hold plain names, apart from web[am].
+    for i in 0..n {
+        if r.order[i] == "_" || r.order[i] == "-" { continue }
+        if (r.name == "vext" && r.order[i] == low) || (r.name != "vext" && r.tests[i].captures(low) is .Some(_)) { at = i; break }
+    }
+    n.to_f64() - at.to_f64()
+}
+
+priv fn first_num(f: Info, keys: [str]) -> Option<f64> {
+    for k in keys { if f.num(k) is .Some(x) && x != 0.0 { return .Some(x) } }
+    .None
+}
+
+priv fn mark(f: Info, r: Rule) -> Mark {
+    let v: Option<f64> = match r.how {
+        .Order => .Some(place(r, if f.has(r.field) { .Some(f.str(r.field)) } else { .None }))
+        .Rank => {
+            let x = f.num(r.field) ?? -1.0
+            .Some(if r.name == "hidden" && x >= -1000.0 { -1.0 } else { x })
+        }
+        .Flag => .Some(if f.str(r.field) != "none" { 0.0 } else { -1.0 })
+        .Text => return Mark { a: 1.0, b: 0.0, s: f.str(r.field), c: 0.0 }
+        .Either => match r.name {
+            "aud_or_vid" => .Some(if f.str("vcodec") != "none" || f.str("acodec") != "none" { 1.0 } else { 0.0 })
+            "br" => first_num(f, ["tbr", "vbr", "abr"])
+            "size" => first_num(f, ["filesize", "filesize_approx"])
+            _ => {
+                let h = first_num(f, ["height"])
+                let w = first_num(f, ["width"])
+                .Some(if h is .Some(a) { if w is .Some(b) { a.min(b) } else { a } } else { w ?? 0.0 })
+            }
+        }
+        _ => {
+            // Any other field may hold text, which sorts above numbers.
+            if f.get(r.field) is .Some(.Str { value }) && number(value) is .None { return Mark { a: 1.0, b: 0.0, s: value.clone(), c: 0.0 } }
+            f.num(r.field)
+        }
+    }
+    if v is .None { v = r.missing }
+    let .Some(x) = v else { return Mark { a: -10.0, b: 0.0, s: "", c: 0.0 } }
+    if r.closest && r.limit is .Some(want) {
+        return Mark { a: 0.0, b: 0.0 - (x - want).abs(), s: "", c: if r.reverse { x - want } else { want - x } }
+    }
+    let high = Mark { a: 0.0, b: x, s: "", c: 0.0 }
+    let low = Mark { a: 0.0, b: 0.0 - x, s: "", c: 0.0 }
+    let .Some(cap) = r.limit else { return if r.reverse { low } else { high } }
+    if !r.reverse && x <= cap { high } else if (r.reverse && x == cap) || x > cap { low } else { Mark { a: -1.0, b: x, s: "", c: 0.0 } }
+}
+
+/// The rules in force: hidden ones first, then what the person asked for, the site and the defaults.
+priv fn rules(user: Vec<str>, site: str, force: bool, free: bool) -> Vec<Rule> fails { Oops } {
+    let items: Vec<str> = ["hidden", "aud_or_vid"]
+    if !force { items.append_move(["hasvid", "ie_pref"]) }
+    let mine: u64 = items.len()
+    for u in user { items.append_move(u.split(",")) }
+    let theirs = items.len()
+    items.append_move(site.split(","))
+    items.append_move(DEFAULT_SORT.split(","))
+    let out: Vec<Rule> = []
+    let m = rx("^ *(?:(\\+)?([a-zA-Z0-9_]+)(?:([~:])(.*?))?)? *$")?
+    for i in 0..items.len() {
+        let c = m.captures(items[i]) ?? fail oops("-S doesn't understand \"${items[i]}\"")
+        let name = canonical(std.text.ascii_lower_str(rx_group(c, items[i], 2)))
+        if name == "" { continue }
+        let closest = rx_group(c, items[i], 3) == "~"
+        let limit: Option<str> = if rx_group(c, items[i], 3) != "" { .Some(rx_group(c, items[i], 4)) } else { .None }
+        let pair: Vec<str> = if name == "codec" { ["vcodec", "acodec"] } else if name == "ext" { ["vext", "aext"] } else { [name] }
+        let limits: Vec<str> = if limit is .Some(t) { t.split(":") } else { [] }
+        for k in 0..pair.len() {
+            if out.find_index({ r => r.name == pair[k] }) is .Some(_) { continue }
+            let cap: Option<str> = if pair.len() == 1 { limit.clone() } else if k < limits.len() { .Some(limits[k].clone()) } else { .None }
+            let known = i < mine || i >= theirs || " vcodec acodec hdr proto vext aext ie_pref hasvid hasaud lang quality filesize fs_approx id height width fps channels tbr vbr abr asr source br size res ".contains(" ${pair[k]} ")
+            if !known && pair[k] != "hidden" && pair[k] != "aud_or_vid" && !FORMAT_FIELDS.contains(" ${pair[k]} ") { fail oops("-S can't sort by \"${pair[k]}\"") }
+            out.push(new_rule(pair[k], rx_group(c, items[i], 1) != "", closest, cap, free)?)
+        }
+    }
+    out
+}
+
+/// Sorts formats from worst to best.
+pub fn sort_formats(move fs: Vec<Info>, user: Vec<str>, site: str, force: bool, free: bool) -> Vec<Info> fails { Oops } {
+    let rs = rules(user, site, force, free)?
+    let marks: Vec<Vec<Mark>> = []
+    let order: Vec<u64> = []
+    for i in 0..fs.len() {
+        let ms: Vec<Mark> = []
+        for r in rs { ms.push(mark(fs[i], r)) }
+        marks.push(ms)
+        order.push(i)
+    }
+    order.sort_by({ x, y => compare(marks[x], marks[y], x, y) })
+    let out: Vec<Info> = []
+    for i in order { out.push(fs[i].clone()) }
+    out
+}
+priv fn compare(x: Vec<Mark>, y: Vec<Mark>, i: u64, j: u64) -> Ordering {
+    for k in 0..x.len() {
+        let a = x[k]
+        let b = y[k]
+        if a.a != b.a { return if a.a < b.a { .Less } else { .Greater } }
+        if a.b != b.b { return if a.b < b.b { .Less } else { .Greater } }
+        let t = std.text.cmp(a.s, b.s)
+        if t != .Equal { return t }
+        if a.c != b.c { return if a.c < b.c { .Less } else { .Greater } }
+    }
+    if i < j { .Less } else { .Greater }
+}
+
+/// Fills in what sorting and selection need: extensions per kind, bitrates, resolution, a size.
+pub fn complete(mut f: Info, duration: f64) {
+    let v = f.str("vcodec")
+    let a = f.str("acodec")
+    let ext = f.str("ext")
+    if !f.has("protocol") { f.put("protocol", vstr(f.str("url").split(":")[0])) }
+    f.put("video_ext", vstr(if v == "none" { "none" } else { ext }))
+    f.put("audio_ext", vstr(if v == "none" && a != "none" { ext } else { "none" }))
+    if v == "none" { f.put("vbr", vint(0)) }
+    if a == "none" { f.put("abr", vint(0)) }
+    let tbr = f.num("tbr")
+    let vbr = f.num("vbr")
+    let abr = f.num("abr")
+    if (vbr ?? 0.0) == 0.0 && v != "none" {
+        vbr = if tbr is .Some(t) && abr is .Some(x) && t != x { .Some(t - x) } else { .None }
+        if vbr is .Some(x) { f.put("vbr", vnum(round3(x))) } else { f.drop("vbr") }
+    }
+    if (abr ?? 0.0) == 0.0 && a != "none" {
+        abr = if tbr is .Some(t) && vbr is .Some(x) && t != x { .Some(t - x) } else { .None }
+        if abr is .Some(x) { f.put("abr", vnum(round3(x))) } else { f.drop("abr") }
+    }
+    if (tbr ?? 0.0) == 0.0 && vbr is .Some(x) && abr is .Some(y) && x + y > 0.0 {
+        tbr = .Some(x + y)
+        f.put("tbr", vnum(round3(x + y)))
+    }
+    if !f.has("resolution") && resolution(f, "") != "" { f.put("resolution", vstr(resolution(f, ""))) }
+    if !f.has("dynamic_range") && v != "none" { f.put("dynamic_range", vstr("SDR")) }
+    if !f.has("aspect_ratio") && f.int("width") > 0 && f.int("height") > 0 {
+        f.put("aspect_ratio", vnum((f.int("width").to_f64() / f.int("height").to_f64() * 100.0).round() / 100.0))
+    }
+    if !f.has("filesize") && !f.has("filesize_approx") && !f.has("manifest_url") && duration > 0.0 && tbr is .Some(t) {
+        f.put("filesize_approx", vint((duration * t * 125.0).to_u64()))
+    }
+    if !f.has("format") {
+        let note = f.str("format_note")
+        f.put("format", vstr("${f.str("format_id")} - ${resolution(f, "unknown")}${if note != "" { " ($note)" } else { "" }}"))
+    }
+}
+priv fn round3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }

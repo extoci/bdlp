@@ -1,0 +1,158 @@
+/// bdlp: download video and audio from YouTube.
+namespace bdlp
+
+pub const VERSION: str = "0.2.0"
+
+/// curl settings and habits from the options.
+priv fn set_up(mut n: Net, o: Options) needs { std.sys.Host } fails { Oops } {
+    n.quiet = o.has("quiet") || (!o.has("verbose") && ["print", "json", "json_one", "get_url", "get_title", "get_id", "get_thumb", "get_description", "get_duration", "get_filename", "get_format"].any({ k => o.has(k) }))
+    n.warnings = !o.has("no_warnings")
+    n.verbose = o.has("verbose")
+    n.traffic = o.has("traffic")
+    n.dump = o.has("dump_pages")
+    n.keep_pages = o.has("write_pages")
+    n.strict = o.has("strict")
+    n.tries = o.num("retries", 10.0)?
+    n.piece_tries = o.num("fragment_retries", 10.0)?
+    n.page_tries = o.num("page_retries", 3.0)?
+    n.pause = o.num("sleep_requests", 0.0)?
+    n.timeout = std.num.max(o.num("timeout", 20.0)?.to_u64(), 1)
+    n.parallel = std.num.min(std.num.max(o.num("parallel", 4.0)?.to_u64(), 1), 64)
+    if o.size("rate")? is .Some(r) { n.rate = r.to_u64() }
+    if o.size("throttled")? is .Some(r) { n.slowest = r.to_u64() }
+    for raw in o.all("retry_sleep") {
+        let p = typed(raw, " http fragment file_access extractor ", "http")
+        if rx_first("^((?:(?:linear|exp)=)?[0-9.]+(?::[0-9.]*){0,2})$", p.1) == "" { fail oops("--retry-sleep takes 5, linear=1:10:2 or exp=1:20, not \"${p.1}\"") }
+        for k in p.0 { n.pauses.insert(0, (k.clone(), p.1.clone())) ?? () }
+        if p.0.len() == 1 && p.1 == raw { n.pauses.insert(0, ("fragment", p.1.clone())) ?? () }
+    }
+    let c: str = ""
+    if o.has("proxy") { conf(mut c, "proxy", o.get("proxy")); if o.get("proxy") == "" { conf(mut c, "noproxy", "*") } }
+    if o.has("insecure") { c.push("insecure\n") }
+    if o.has("legacy") { c.push("tls-max = \"1.2\"\n") }
+    if o.get("ip") == "4" { c.push("ipv4\n") }
+    if o.get("ip") == "6" { c.push("ipv6\n") }
+    if o.has("bind") { conf(mut c, "interface", o.get("bind")) }
+    if o.has("cert") { conf(mut c, "cert", expand_env(o.get("cert"))) }
+    if o.has("cert_key") { conf(mut c, "key", expand_env(o.get("cert_key"))) }
+    if o.has("cert_pass") { conf(mut c, "pass", o.get("cert_pass")) }
+    if o.has("file_urls") { conf(mut c, "proto", "=http,https,file") }
+    n.conf = c
+    for h in o.all("header") {
+        if !h.contains(":") { fail oops("--add-headers takes NAME:VALUE, not \"$h\"") }
+        // Cookies have rules about which site may see them; plain headers don't.
+        if std.text.ascii_lower_str(h).starts_with("cookie:") { fail oops("give cookies with --cookies or -b, so that they only go to their own site") }
+        n.headers.push(h.clone())
+    }
+    if o.has("agent") { n.headers.push("User-Agent: ${o.get("agent")}") }
+    if o.has("referer") { n.headers.push("Referer: ${o.get("referer")}") }
+    let tty = std.sys.Stdio.is_tty(2)
+    n.show.on = !o.has("no_progress") && (o.has("progress") || (!n.quiet && tty))
+    n.show.newline = o.has("newline") || (n.show.on && !tty)
+    n.show.title = o.has("console") && tty
+    n.show.delta = o.num("progress_delta", if n.show.newline && !tty { 1.0 } else { 0.0 })?
+    for raw in o.all("progress_text") {
+        let p = typed(raw, " download download-title postprocess postprocess-title ", "download")
+        for k in p.0 { if k == "download" { n.show.template = p.1.clone() } else if k == "download-title" { n.show.title_template = p.1.clone() } }
+    }
+    if o.get("cookies") != "" {
+        let p = expand_env(o.get("cookies"))
+        n.jar = std.sys.Fs.read_text(p) catch { _ => fail oops("can't read the cookies in $p") }
+        if !n.jar.ends_with("\n") { n.jar.push("\n") }
+    }
+    if o.get("browser") != "" { n.jar.push(browser_cookies(o.get("browser"), n.tmp, n.quiet)?) }
+}
+
+priv fn batch_urls(o: Options) -> Vec<str> needs { std.sys.Host } fails { Oops } {
+    let out: Vec<str> = []
+    if o.get("batch") == "" { return out }
+    let p = expand_env(o.get("batch"))
+    let text = if p == "-" { read_stdin()? } else { std.sys.Fs.read_text(p) catch { _ => fail oops("can't read $p") } }
+    if text.starts_with("\u{feff}") { text = cut(text, 3, text.len()) }
+    for line in text.split("\n") {
+        let l = line.trim()
+        if l == "" || l.starts_with("#") || l.starts_with(";") || l.starts_with("]") { continue }
+        // A comment needs a space before it, since # is also part of addresses.
+        out.push(rx_first("^(.*?)(?:\\s#.*)?$", l).trim())
+    }
+    out
+}
+
+/// Works from a saved .info.json. Its links may be stale, so then the page is asked again.
+priv fn from_saved(mut c: Crew, file: str) needs { std.sys.Host } fails { Oops } {
+    let text = std.sys.Fs.read(expand_env(file)) catch { e => fail oops("can't read $file: $e") }
+    let v = std.json.Value.parse_bytes(text.view_of()) catch { _ => fail oops("$file isn't JSON") }
+    let i = Info.from(v)
+    let entries = list_of(i, "entries")
+    let whole: Vec<Info> = if entries.len() > 0 { entries.clone() } else { [i.clone()] }
+    for x in mut whole {
+        for k in ["requested_formats", "requested_subtitles", "requested_downloads", "filepath", "filename", "_filename", "format", "format_id"] { x.drop(k) }
+        // What was chosen last time says nothing about this time.
+        if x.has("formats") { for k in FORMAT_FIELDS.trim().split(" ") { x.drop(k) } }
+        let r: Result<u8, Oops> = try {
+            if !x.has("formats") && !(x.has("url") && x.str("_type") != "url") { let _ = c.url(if x.str("webpage_url") != "" { x.str("webpage_url") } else { x.str("url") }, Info.new())?; 0u8 }
+            else { let _ = c.video(Found { info: x.clone() }, Info.new(), x.str("webpage_url"))?; 0u8 }
+        }
+        if r is .Err(e) {
+            if !e.stale || x.str("webpage_url") == "" { fail e }
+            c.net.warn("the saved info didn't work (${e.msg}); asking the site again")
+            let _ = c.url(x.str("webpage_url"), Info.new())?
+        }
+    }
+}
+
+priv fn go(n: Net, o: Options) -> u8 needs { std.sys.Host } fails { Oops } {
+    let urls = o.urls.clone()
+    urls.append_move(batch_urls(o)?)
+    if urls.len() == 0 && !o.has("load_info") {
+        if o.has("rm_cache") { return 0 }
+        std.sys.Stdio.eprintln("Give bdlp a URL. bdlp --help shows the options.")
+        return 2
+    }
+    let c = Crew.open(n.clone(), o.clone())?
+    if o.has("load_info") { from_saved(mut c, o.get("load_info"))? }
+    let one = c.names.lookup("default") ?? ""
+    if urls.len() > 1 && one != "" && one != "-" && !one.contains("%") && !c.simulate { fail oops("-o $one would give every video the same name. Use a template such as '%(title)s.%(ext)s'") }
+    let halted = false
+    for u in urls {
+        let r: Result<Option<Info>, Oops> = try { let at = c.typed_url(u)?; c.url(at, Info.new())? }
+        match r {
+            .Ok(i) => { if c.o.has("json_one") && i is .Some(x) { put_out("${json_text(tidy_json(x, false), true, 0)}\n") } }
+            .Err(e) => {
+                if e.stop { fail e }
+                if e.halt {
+                    c.net.say("Stopping: ${e.msg}")
+                    halted = true
+                    if !c.o.has("break_per") { break }
+                    c.downloads = 0
+                } else { c.trouble(e)? }
+            }
+        }
+    }
+    if c.failed > 1 { std.sys.Stdio.eprintln("${c.failed} failed") }
+    if c.failed > 0 { 1 } else if halted { 101 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let o = load_options(std.os.args()) catch { Oops { msg, .. } => { std.sys.Stdio.eprintln("error: $msg"); return 2 } }
+        if o.has("help") { put_out(help_text()); return 0 }
+        if o.has("version") { put_out("$VERSION\n"); return 0 }
+        if o.has("sites") { put_out("youtube\nyoutube:playlist\nyoutube:tab\nyoutube:search\nyoutube:music\nyoutube:clip\nvimeo\ngeneric\n"); return 0 }
+        let n = Net.open(o.has("quiet")) catch { Oops { msg, .. } => { std.sys.Stdio.eprintln("error: $msg"); return 1 } }
+        let code: Result<u8, Oops> = try {
+            set_up(mut n, o)?
+            if o.has("rm_cache") { let dir = cache_dir(o); if dir != "" && have(dir) { n.say("Deleting $dir"); std.sys.Fs.remove_tree(dir) catch { e => fail oops("can't delete $dir: $e") } } }
+            go(n, o)?
+        }
+        n.close()
+        match code {
+            .Ok(c) => c
+            .Err(e) => {
+                if e.halt { std.sys.Stdio.eprintln("Stopping: ${e.msg}"); return 101 }
+                std.sys.Stdio.eprintln(if e.stop { e.msg.clone() } else { "error: ${e.msg}" })
+                if e.stop && !e.msg.contains("--abort-on-error") { 130 } else { 1 }
+            }
+        }
+    }
+}

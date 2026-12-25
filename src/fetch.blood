@@ -1,0 +1,419 @@
+/// Downloading one chosen format, whatever way it's served, into one file.
+namespace bdlp
+
+/// A stream that comes as many files.
+pub struct Stream { segs: Vec<Segment>, ended: bool, target: f64 }
+
+pub fn headers_of(f: Info) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.get("http_headers") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { out.push("${keys[i]}: ${values[i].as_str() ?? ""}") }
+    }
+    out
+}
+
+/// Clears a leftover work folder that belongs to another download, and makes a fresh one.
+pub fn work_dir(dir: str, source: str, again: bool) needs { std.sys.Fs } fails { Oops } {
+    let mark = "$dir/source"
+    if have(dir) {
+        let was = if have(mark) { std.sys.Fs.read_text(mark) catch { _ => "" } } else { "" }
+        if was == source && !again { return }
+        if was == "" { fail oops("$dir is in the way and bdlp didn't make it") }
+        std.sys.Fs.remove_tree(dir) catch { e => fail disk(e) }
+    }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail disk(e) }
+    std.sys.Fs.write(mark, std.bytes.of_str(source)) catch { e => fail disk(e) }
+}
+
+/// The key for each segment, fetched once.
+pub struct Keys { net: Net, headers: Vec<str>, known: Map<str, Vec<u8>> }
+pub fn Keys.open(mut k: Keys, s: Segment, move data: Vec<u8>) -> Vec<u8> needs { std.sys.Host } fails { Oops } {
+    if s.key == "" { return data }
+    if !k.known.contains(s.key) {
+        let r = k.net.get(s.key, k.headers.view_of())?
+        if r.body.len() != 16 { fail oops("the site sent a bad decryption key") }
+        k.known.insert(s.key.clone(), r.body)
+    }
+    let .Some(key) = k.known.get_view(s.key) else { fail oops("missing decryption key") }
+    Aes128.new(key.view_of()).cbc_decrypt(s.iv.view_of(), data.view_of()) ?? fail oops("a segment didn't decrypt")
+}
+
+/// Moves downloaded pieces to the end of `out`, freeing each one as it goes.
+pub fn append_pieces(mut k: Keys, segs: Vec<Segment>, jobs: Vec<Job>, out: str, keep: bool) needs { std.sys.Host } fails { Oops } {
+    let w = std.sys.Fs.open(out, .Append) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move w)
+    for i in 0..jobs.len() {
+        let data = std.sys.Fs.read(jobs[i].path) catch { e => fail disk(e) }
+        if data.len() > 0 && i < segs.len() { data = k.open(segs[i], move data)? }
+        std.sys.Fs.write_all(w, data.view_of()) catch { e => fail disk(e) }
+        if !keep { std.sys.Fs.remove(jobs[i].path) catch { e => fail disk(e) } }
+    }
+}
+
+pub fn to_jobs(segs: Vec<Segment>, base: str) -> Vec<Job> {
+    let out: Vec<Job> = []
+    for i in 0..segs.len() { out.push(Job { url: segs[i].url.clone(), path: "$base.$i", from: segs[i].from, len: segs[i].len, ranged: segs[i].ranged, spare: !segs[i].init }) }
+    out
+}
+
+/// The pieces of a format that lists them, or of its HLS playlist.
+pub fn Crew.stream(c: Crew, n: Net, f: Info) -> Stream needs { std.sys.Host } fails { Oops } {
+    let hs = headers_of(f)
+    if f.get("fragments") is .Some(fs) {
+        let segs: Vec<Segment> = []
+        for x in all_at(fs, "*") {
+            let s = Segment { url: jstr(x, "url"), secs: jat(x, "duration").map_or(0.0, { move d => d.as_f64() ?? 0.0 }), init: segs.len() == 0 && jat(x, "duration") is .None }
+            if s.url == "" { s.url = resolve(f.str("fragment_base_url"), jstr(x, "path")) }
+            let r = jstr(x, "range").split("-")
+            if r.len() == 2 && digits(r[0]) is .Some(a) && digits(r[1]) is .Some(b) && b >= a { s.ranged = true; s.from = a; s.len = b - a + 1 }
+            segs.push(s)
+        }
+        return Stream { segs, ended: true, target: 5.0 }
+    }
+    let r = n.get(f.str("url"), hs.view_of())?
+    let p = hls_segments(r.text(), r.url)?
+    let ended = p.ended
+    let target = p.target
+    Stream { segs: p.segs.filter({ s => !s.gap }).map { s => s.clone() }, ended, target }
+}
+
+pub fn Crew.chunk(c: Crew) -> u64 fails { Oops } {
+    let x = c.o.size("chunk")? ?? 10_485_760.0
+    if x <= 0.0 { 0 } else { std.num.max(x.to_u64(), 65536) }
+}
+pub fn Crew.http_jobs(c: Crew, f: Info, base: str) -> Vec<Job> fails { Oops } {
+    let out: Vec<Job> = []
+    let size = f.int("filesize")
+    let chunk = c.chunk()?
+    if size == 0 || chunk == 0 { return [Job { url: f.str("url"), path: "$base.0", len: size }] }
+    // Always in ranges when the size is known: YouTube slows down requests without one.
+    let from: u64 = 0
+    while from < size {
+        let len = std.num.min(chunk, size - from)
+        out.push(Job { url: f.str("url"), path: "$base.${out.len()}", from, len, ranged: true })
+        from = from + len
+    }
+    out
+}
+
+/// What `--downloader` says for a protocol, or `""` for bdlp's own.
+pub fn Crew.tool_for(c: Crew, proto: str) -> str {
+    let kind = if proto.starts_with("m3u8") { "m3u8" } else if proto.starts_with("http_dash") { "dash" } else { "http" }
+    let got = ""
+    let usual = ""
+    for t in c.o.all("tool") {
+        let p = typed(t, " http ftp m3u8 dash rtsp rtmp mms default ", "default")
+        if p.0.contains(kind) { got = p.1.clone() } else if p.0.contains("default") { usual = p.1.clone() }
+    }
+    let name = if got != "" { got } else { usual }
+    if name == "native" || name == "m3u8_native" { "" } else { name }
+}
+
+/// Downloads `jobs` with another program.
+pub fn Crew.with_tool(c: Crew, tool: str, n: Net, jobs: Vec<Job>, hs: Vec<str>) needs { std.sys.Host } fails { Oops } {
+    let kind = split_ext(base_name(tool)).0
+    let args = tool_args(c.o.all("tool_args"))?
+    let extra = args.lookup(kind) ?? args.lookup("default") ?? []
+    let ua = hs.any({ h => std.text.ascii_lower_str(h).starts_with("user-agent:") })
+    let heads = hs.clone()
+    for h in n.headers { if !(ua && std.text.ascii_lower_str(h).starts_with("user-agent:")) { heads.push(h.clone()) } }
+    if !heads.any({ h => std.text.ascii_lower_str(h).starts_with("user-agent:") }) { heads.push("User-Agent: $UA") }
+    let proxy = c.o.get("proxy")
+    let todo: Vec<Job> = []
+    for j in jobs { if !have(j.path) { todo.push(j.clone()) } }
+    if todo.len() == 0 { return }
+    if kind.contains("aria2") {
+        let list = ""
+        for j in todo { list.push("${j.url}\n out=${base_name(j.path)}\n") }
+        let path = "${n.tmp}/aria2"
+        std.sys.Fs.write(path, std.bytes.of_str(list)) catch { e => fail disk(e) }
+        let cmd = std.sys.command(tool)
+        for a in ["--no-conf", "--auto-save-interval=10", "--console-log-level=warn", "--summary-interval=0", "--download-result=hide", "--http-accept-gzip=true", "--file-allocation=none", "-x16", "-j16", "-s16", "--min-split-size=1M", "--uri-selector=inorder"] { std.sys.arg(mut cmd, a) }
+        for h in heads { std.sys.arg(mut cmd, "--header=$h") }
+        if n.rate > 0 { std.sys.arg(mut cmd, "--max-overall-download-limit=${n.rate}") }
+        if c.o.get("bind") != "" { std.sys.arg(mut cmd, "--interface=${c.o.get("bind")}") }
+        if proxy != "" { std.sys.arg(mut cmd, "--all-proxy=$proxy") }
+        std.sys.arg(mut cmd, "--check-certificate=${if c.o.has("insecure") { "false" } else { "true" }}")
+        std.sys.arg(mut cmd, "--show-console-readout=${if n.show.on { "true" } else { "false" }}")
+        for a in extra { std.sys.arg(mut cmd, a) }
+        let dir = dir_name(todo[0].path)
+        for a in ["--allow-overwrite=true", "--always-resume=false", "--auto-file-renaming=false", "--force-save=false", "--dir=${if is_absolute(dir) { dir } else { "./$dir" }}", "--input-file=$path"] { std.sys.arg(mut cmd, a) }
+        c.run_loud(cmd)?
+        for j in todo { if !have(j.path) { fail oops("aria2c didn't finish ${base_name(j.path)}") } }
+        return
+    }
+    if !" wget wget2 axel curl http httpie ".contains(" $kind ") { fail oops("--downloader knows aria2c, wget, axel, curl, httpie and ffmpeg, not \"$tool\"") }
+    for j in todo {
+        let cmd = std.sys.command(if kind == "httpie" { "http" } else { tool })
+        let tmp = "${j.path}.tmp"
+        match kind {
+            "curl" => {
+                for a in ["-q", "--location", "--fail", "--compressed", "-o", tmp.clone()] { std.sys.arg(mut cmd, a) }
+                for h in heads { std.sys.arg(mut cmd, "-H"); std.sys.arg(mut cmd, h) }
+                if j.ranged { std.sys.arg(mut cmd, "-r"); std.sys.arg(mut cmd, "${j.from}-${j.from + j.len - 1}") }
+                if n.rate > 0 { std.sys.arg(mut cmd, "--limit-rate"); std.sys.arg(mut cmd, "${n.rate}") }
+                if proxy != "" { std.sys.arg(mut cmd, "--proxy"); std.sys.arg(mut cmd, proxy) }
+                if c.o.has("insecure") { std.sys.arg(mut cmd, "--insecure") }
+            }
+            "axel" => {
+                for a in ["-o", tmp.clone()] { std.sys.arg(mut cmd, a) }
+                for h in heads { std.sys.arg(mut cmd, "-H"); std.sys.arg(mut cmd, h) }
+            }
+            "http" | "httpie" => { for a in ["--download", "--output", tmp.clone()] { std.sys.arg(mut cmd, a) } }
+            _ => {
+                for a in ["-O", tmp.clone(), "-nv"] { std.sys.arg(mut cmd, a) }
+                for h in heads { std.sys.arg(mut cmd, "--header=$h") }
+                if n.rate > 0 { std.sys.arg(mut cmd, "--limit-rate=${n.rate}") }
+                if c.o.get("bind") != "" { std.sys.arg(mut cmd, "--bind-address=${c.o.get("bind")}") }
+                if proxy != "" { for v in ["http_proxy", "https_proxy"] { std.sys.arg(mut cmd, "--execute"); std.sys.arg(mut cmd, "$v=$proxy") } }
+                if c.o.has("insecure") { std.sys.arg(mut cmd, "--no-check-certificate") }
+            }
+        }
+        for a in extra { std.sys.arg(mut cmd, a) }
+        if kind != "curl" && kind != "http" && kind != "httpie" { std.sys.arg(mut cmd, "--") }
+        std.sys.arg(mut cmd, j.url)
+        if kind == "http" || kind == "httpie" { for h in heads { std.sys.arg(mut cmd, h.replace(": ", ":")) } }
+        c.run_loud(cmd)?
+        put_over(tmp, j.path)?
+    }
+}
+/// Runs a program that talks to the terminal itself.
+pub fn Crew.run_loud(c: Crew, given: std.sys.Command) needs { std.sys.Host } fails { Oops } {
+    let cmd = given.clone()
+    // Standard output is for bdlp's own results.
+    let words: Vec<str> = cmd.args.map { a => shell_quote(a) }
+    c.net.debug("${cmd.program} ${std.text.join(words, " ")}")
+    cmd.stdout = if c.net.quiet || on_windows() { std.sys.Stream.Null } else { std.sys.Stream.File { path: "/dev/stderr", append: true } }
+    cmd.stderr = std.sys.Stream.Inherit
+    let r = run_tool(cmd)?
+    if !went_well(r) { fail oops("${base_name(cmd.program)} failed (${r.status})") }
+}
+
+/// Lets ffmpeg download: for parts of a video, or because the person wants it.
+pub fn Crew.with_ffmpeg(c: Crew, i: Info, out: str) needs { std.sys.Host } fails { Oops } {
+    let t = c.tools.clone() ?? fail no_ffmpeg("downloading only a part")
+    let fs = parts_of(i)
+    let start = i.num("section_start") ?? 0.0
+    let end = i.num("section_end")
+    let ins: Vec<Leg> = []
+    for f in fs {
+        let o: Vec<str> = ["-hide_banner"]
+        let hs = headers_of(if f.has("http_headers") { f } else { i })
+        for h in c.net.headers { if !hs.any({ x => std.text.ascii_lower_str(x.split(":")[0]) == std.text.ascii_lower_str(h.split(":")[0]) }) { hs.push(h.clone()) } }
+        if !hs.any({ h => std.text.ascii_lower_str(h).starts_with("user-agent:") }) { hs.push("User-Agent: $UA") }
+        o.push("-headers")
+        o.push("${std.text.join(hs, "\r\n")}\r\n")
+        let proxy = c.o.get("proxy")
+        if proxy != "" {
+            if proxy.starts_with("socks") { c.net.warn("ffmpeg can't use a SOCKS proxy, so it connects directly") }
+            else { o.push("-http_proxy"); o.push(if proxy.contains("://") { proxy } else { "http://$proxy" }) }
+        }
+        if start > 0.0 { o.push("-ss"); o.push(fixed(start, 3)) }
+        if end is .Some(e) { o.push("-t"); o.push(fixed(e - start, 3)) }
+        ins.push(Leg { path: f.str("url"), opts: o })
+    }
+    let o: Vec<str> = []
+    if !(start > 0.0 || end is .Some(_)) || !c.o.has("keyframes") { o.push("-c"); o.push("copy") }
+    if fs.len() > 1 { for k in 0..fs.len() { o.push("-map"); o.push("$k:0") } }
+    let ext = i.str("ext")
+    if i.on("is_live") && fs.len() == 1 && fs[0].str("protocol").starts_with("m3u8") { o.push("-f"); o.push("mpegts") }
+    else {
+        o.push("-f")
+        o.push(match ext { "aac" => "adts", "m4a" => "ipod", "mka" | "mkv" => "matroska", "ts" => "mpegts", "ogv" => "ogg", "weba" => "webm", _ => ext.clone() })
+    }
+    // Its progress is the only thing to look at meanwhile.
+    c.net.say("ffmpeg is downloading ${if end is .Some(e) { "${span_text(start, ":")} to ${span_text(e, ":")}" } else if start > 0.0 { "from ${span_text(start, ":")}" } else { "it" }}")
+    let tmp = middle_ext(out, "temp")
+    t.run("ffmpeg", ins, [Leg { path: tmp.clone(), opts: o }])?
+    put_over(tmp, out)?
+}
+
+/// Downloads format `f` to `out`. An interrupted download continues where it stopped.
+pub fn Crew.fetch(c: Crew, f: Info, out: str, label: str) needs { std.sys.Host } fails { Oops } {
+    let proto = f.str("protocol")
+    let n = c.net.clone()
+    let hs = headers_of(f)
+    let tool = c.tool_for(proto)
+    if tool == "ffmpeg" { c.with_ffmpeg(f, out)?; return }
+    let dir = "$out.bdlp"
+    // The size is part of it, so pieces of a re-encoded version never mix with the old one's.
+    work_dir(dir, "${f.str("webpage_url")} ${f.str("format_id")} ${f.str("filesize")} ${f.str("ext")}\n", c.o.has("no_continue"))?
+    let base = "$dir/part"
+    let keep = c.o.has("keep_parts")
+    if proto.starts_with("youtube_live_chat") {
+        c.chat(f, "$dir/chat")?
+        put_over("$dir/chat", out)?
+    } else if proto == "mhtml" {
+        c.slides(n, f, base, out)?
+    } else if proto.starts_with("m3u8") || f.has("fragments") {
+        let s = c.stream(n, f)?
+        if f.on("is_live") && !s.ended { c.record(n, f, s, dir, out)?; return }
+        if s.segs.len() == 0 { fail oops("$label: there is nothing in the stream") }
+        let jobs = to_jobs(s.segs, base)
+        if tool != "" { c.with_tool(tool, n, jobs, hs)? } else { n.download(jobs, hs.view_of(), label)? }
+        let joined = "$dir/joined"
+        if have(joined) { std.sys.Fs.remove(joined) catch { e => fail disk(e) } }
+        let k = Keys { net: n, headers: hs, known: Map.new() }
+        append_pieces(mut k, s.segs, jobs, joined, keep)?
+        if out.ends_with(".vtt") { tidy_vtt(joined)? }
+        put_over(joined, out)?
+    } else if c.o.has("no_part") && f.has("url") {
+        let size = f.int("filesize")
+        let step = c.chunk()?
+        if size == 0 || step == 0 { n.download([Job { url: f.str("url"), path: out.clone(), len: size, direct: true }], hs.view_of(), label)? }
+        else {
+            // One range after the other, each added to the file as soon as it's there.
+            if c.o.has("no_continue") || size_of(out) > size { std.sys.Fs.write(out, []) catch { e => fail disk(e) } }
+            let count = (size + step - 1) / step
+            while size_of(out) < size {
+                let at = size_of(out)
+                let j = Job { url: f.str("url"), path: "$base.at$at", from: at, len: std.num.min(step, size - at), ranged: true }
+                n.download([j.clone()], hs.view_of(), if count > 1 { "$label ${at / step + 1}/$count" } else { label })?
+                let data = std.sys.Fs.read(j.path) catch { e => fail disk(e) }
+                let w = std.sys.Fs.open(out, .Append) catch { e => fail disk(e) }
+                defer std.sys.Fs.close_quiet(move w)
+                std.sys.Fs.write_all(w, data.view_of()) catch { e => fail disk(e) }
+                std.sys.Fs.remove(j.path) catch { e => fail disk(e) }
+            }
+        }
+    } else {
+        let jobs = c.http_jobs(f, base)?
+        if tool != "" { jobs = [Job { url: f.str("url"), path: "$base.0", len: f.int("filesize") }]; c.with_tool(tool, n, jobs, hs)? }
+        else { n.download(jobs, hs.view_of(), label)? }
+        // The first piece grows into the file, so joining needs little extra room.
+        if jobs.len() > 1 { join_onto_first(jobs, keep)? }
+        put_over(jobs[0].path, out)?
+    }
+    if !keep { std.sys.Fs.remove_tree(dir) catch { e => fail disk(e) } }
+}
+
+/// Appends pieces 2.. to piece 1. Its size says how far that got, in case it's interrupted.
+pub fn join_onto_first(jobs: Vec<Job>, keep: bool) needs { std.sys.Host } fails { Oops } {
+    let w = std.sys.Fs.open(jobs[0].path, .Append) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move w)
+    for i in 1..jobs.len() {
+        let at = jobs[i].from - jobs[0].from
+        // A crash halfway through a piece leaves too much; cut back to where this piece starts.
+        let size = std.sys.Fs.size(w) catch { e => fail disk(e) }
+        if size >= at + jobs[i].len { continue }
+        if size > at { std.sys.Fs.truncate(w, at) catch { e => fail disk(e) } }
+        let data = std.sys.Fs.read(jobs[i].path) catch { e => fail disk(e) }
+        std.sys.Fs.write_all(w, data.view_of()) catch { e => fail disk(e) }
+        // An empty file stays behind so the piece still counts as downloaded.
+        if !keep { std.sys.Fs.write(jobs[i].path, []) catch { e => fail disk(e) } }
+    }
+}
+
+/// Subtitles in HLS repeat their header, and the cues at the edges, in every piece.
+pub fn tidy_vtt(path: str) needs { std.sys.Fs } fails { Oops } {
+    let text = std.sys.Fs.read(path) catch { e => fail disk(e) }
+    let whole = std.text.from_utf8_lossy(text.view_of()).replace("\r\n", "\n")
+    let out = "WEBVTT\n"
+    for line in whole.split("\n\n")[0].split("\n") { if line.starts_with("Kind:") || line.starts_with("Language:") { out.push("$line\n") } }
+    out.push("\n")
+    let had: Set<str> = Set.new()
+    for block in whole.replace("WEBVTT", "\n\nWEBVTT").split("\n\n") {
+        let b = block.trim()
+        if b == "" || b.starts_with("WEBVTT") || !b.contains("-->") || had.contains(b) { continue }
+        had.insert(b.clone())
+        out.push("$b\n\n")
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(out)) catch { e => fail disk(e) }
+}
+
+/// Sends a format to standard output as it downloads, for `-o -`.
+pub fn Crew.pour(c: Crew, f: Info, label: str) needs { std.sys.Host } fails { Oops } {
+    let n = c.net.clone()
+    let hs = headers_of(f)
+    let base = "${n.tmp}/pour"
+    let segs: Vec<Segment> = []
+    let jobs: Vec<Job> = []
+    if f.str("protocol").starts_with("m3u8") || f.has("fragments") {
+        segs = c.stream(n, f)?.segs
+        jobs = to_jobs(segs, base)
+    } else { jobs = c.http_jobs(f, base)? }
+    let k = Keys { net: n.clone(), headers: hs.clone(), known: Map.new() }
+    let at: u64 = 0
+    while at < jobs.len() {
+        let end = std.num.min(at + n.parallel, jobs.len())
+        n.download(jobs.slice(at, end), hs.view_of(), label)?
+        for i in at..end {
+            let data = std.sys.Fs.read(jobs[i].path) catch { e => fail disk(e) }
+            if i < segs.len() { data = k.open(segs[i], move data)? }
+            std.sys.Stdio.write_out_no_sigpipe(data.view_of()) catch { _ => fail Oops { msg: "whatever was reading the output has closed", stop: true } }
+            std.sys.Fs.remove(jobs[i].path) catch { e => fail disk(e) }
+        }
+        at = end
+    }
+}
+
+/// Whether the start of a format can be downloaded.
+pub fn Crew.works(c: Crew, f: Info) -> bool needs { std.sys.Host } fails { Oops } {
+    c.net.say("Testing format ${f.str("format_id")}")
+    let hs = headers_of(f)
+    let ok: Result<bool, Oops> = try {
+        let url = f.str("url")
+        let range = "range = \"0-10240\"\n"
+        if f.str("protocol").starts_with("m3u8") || f.has("fragments") {
+            let s = c.stream(c.net, f)?
+            if s.segs.len() == 0 { fail oops("nothing in it") }
+            url = s.segs[0].url.clone()
+            if s.segs[0].ranged { range = "range = \"${s.segs[0].from}-${s.segs[0].from + s.segs[0].len - 1}\"\n" }
+        }
+        let r = c.net.ask(url, hs.view_of(), .None, range)?
+        r.status < 400 && r.body.len() > 0
+    }
+    match ok {
+        .Ok(b) => b
+        .Err(e) => { if e.stop { fail e }; false }
+    }
+}
+
+// Storyboards.
+
+priv const SLIDE_STYLE: str = "html{overflow-y:scroll;scroll-snap-type:y mandatory}body{scroll-snap-type:y mandatory;display:flex;flex-flow:column}body>figure{max-width:100vw;max-height:100vh;scroll-snap-align:center}body>figure>figcaption{text-align:center;height:2.5em}body>figure>img{display:block;margin:auto;max-width:100%;max-height:calc(100vh - 5em)}"
+
+/// The kind of picture `data` holds, or `""`.
+pub fn image_kind(data: [u8]) -> str {
+    if data.len() < 12 { return "" }
+    if data[0] == 0xff && data[1] == 0xd8 { "jpeg" }
+    else if data[0] == 0x89 && data[1] == 'P' { "png" }
+    else if data[0] == 'R' && data[1] == 'I' && data[8] == 'W' && data[9] == 'E' { "webp" }
+    else if data[0] == 'G' && data[1] == 'I' && data[2] == 'F' { "gif" }
+    else { "" }
+}
+pub fn srt_time(s: f64) -> str {
+    let ms = (s * 1000.0).round().to_u64()
+    "${two(ms / 3_600_000)}:${two(ms / 60000 % 60)}:${two(ms / 1000 % 60)},${pad("${ms % 1000}", 3, false, "0")}"
+}
+
+/// Saves a storyboard as one web page with the pictures inside (MHTML).
+pub fn Crew.slides(c: Crew, n: Net, f: Info, base: str, out: str) needs { std.sys.Host } fails { Oops } {
+    let s = c.stream(n, f)?
+    let jobs: Vec<Job> = []
+    for i in 0..s.segs.len() { jobs.push(Job { url: s.segs[i].url.clone(), path: "$base.$i", spare: true }) }
+    let hs = headers_of(f)
+    n.download(jobs, hs.view_of(), "storyboard")?
+    let edge = cut(std.text.to_hex(std.crypto.sha256(f.str("url")).to_vec()), 0, 32)
+    let title = if f.has("title") { f.str("title") } else { f.str("format_id") }
+    let page = "<!DOCTYPE html><html><head><meta name=\"generator\" content=\"bdlp\"><title>${html_text(title)}</title><style>$SLIDE_STYLE</style><body>"
+    let at = 0.0
+    for i in 0..s.segs.len() {
+        let to = at + s.segs[i].secs
+        page.push("<figure><figcaption>Slide #${i + 1}: ${srt_time(at)} – ${srt_time(to)}</figcaption><img src=\"cid:$i.$edge@bdlp.invalid\"></figure>")
+        at = to
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_str("MIME-Version: 1.0\r\nFrom: <nowhere@bdlp.invalid>\r\nTo: <nowhere@bdlp.invalid>\r\nSubject: =?utf-8?B?${std.enc.base64_str(std.bytes.of_str(title).view_of(), .Standard)}?=\r\nContent-type: multipart/related; boundary=\"$edge\"; type=\"text/html\"\r\n\r\n")
+    o.push_str("--$edge\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\n\r\n$page\r\n")
+    for i in 0..jobs.len() {
+        let data = std.sys.Fs.read(jobs[i].path) catch { e => fail disk(e) }
+        if data.len() == 0 { continue }
+        let kind = image_kind(data.view_of())
+        o.push_str("--$edge\r\nContent-ID: <$i.$edge@bdlp.invalid>\r\nContent-type: image/${if kind == "" { "jpeg" } else { kind }}\r\nContent-length: ${data.len()}\r\nContent-location: ${jobs[i].url}\r\n\r\n")
+        o.push_bytes(data.view_of())
+        o.push_str("\r\n")
+    }
+    o.push_str("--$edge--\r\n\r\n")
+    std.sys.Fs.write(out, std.bytes.Bytes.into_vec(move o)) catch { e => fail disk(e) }
+}

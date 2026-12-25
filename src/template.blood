@@ -1,0 +1,593 @@
+/// `%(field)s` templates: file names, --print, --exec and --parse-metadata.
+///
+/// A field is `name.key.0.1:3`, then maths (`+1`), then `>strftime`, `,other field`,
+/// `&replacement` and `|default`, in that order; the conversion follows the bracket.
+namespace bdlp
+
+pub struct Naming {
+    /// Written where a value is missing.
+    na: str = "NA",
+    /// The result is a file name, so values must not contain separators and the like.
+    file: bool = false,
+    restrict: bool = false,
+    /// Keep every character a Unix file name allows.
+    unix: bool = false,
+    /// The result goes to a shell, so only safe conversions are allowed.
+    exec: bool = false,
+}
+
+priv struct Spec { flags: str, width: u64, prec: Option<u64>, kind: str }
+
+/// A value as Python prints it, which is what existing templates expect.
+pub fn show_value(v: std.json.Value) -> str { if v is .Str { value } { value.clone() } else { repr(v) } }
+
+priv fn repr(v: std.json.Value) -> str {
+    match v {
+        .Null => "None"
+        .Bool { value } => if value { "True" } else { "False" }
+        .Number { value } => value.text.clone()
+        .Str { value } => {
+            let q = if value.contains("'") && !value.contains("\"") { "\"" } else { "'" }
+            let t = value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+            if q == "'" { t = t.replace("'", "\\'") }
+            "$q$t$q"
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(repr(items[i])) }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${repr(vstr(keys[i]))}: ${repr(values[i])}") }
+            "{${std.text.join(parts, ", ")}}"
+        }
+    }
+}
+
+/// JSON the way `%()j` prints it: spaces after separators, optionally ASCII only and indented.
+pub fn json_text(v: std.json.Value, ascii: bool, indent: u64) -> str {
+    let out: str = ""
+    put_json(mut out, v, ascii, indent, 0)
+    out
+}
+priv fn put_json(mut out: str, v: std.json.Value, ascii: bool, indent: u64, depth: u64) {
+    match v {
+        .Null => out.push("null")
+        .Bool { value } => out.push(if value { "true" } else { "false" })
+        .Number { value } => out.push(value.text)
+        .Str { value } => put_json_str(mut out, value, ascii)
+        .List { items } => {
+            if items.len() == 0 { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                json_gap(mut out, i, indent, depth + 1)
+                put_json(mut out, items[i], ascii, indent, depth + 1)
+            }
+            if indent > 0 { out.push("\n${" ".repeat(indent * depth)}") }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { out.push("{}"); return }
+            out.push("{")
+            for i in 0..keys.len() {
+                json_gap(mut out, i, indent, depth + 1)
+                put_json_str(mut out, keys[i], ascii)
+                out.push(": ")
+                put_json(mut out, values[i], ascii, indent, depth + 1)
+            }
+            if indent > 0 { out.push("\n${" ".repeat(indent * depth)}") }
+            out.push("}")
+        }
+    }
+}
+priv fn json_gap(mut out: str, i: u64, indent: u64, depth: u64) {
+    if indent > 0 { out.push("${if i > 0 { "," } else { "" }}\n${" ".repeat(indent * depth)}") }
+    else if i > 0 { out.push(", ") }
+}
+priv fn put_json_str(mut out: str, s: str, ascii: bool) {
+    out.push("\"")
+    for c in chars(s) {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") }
+        else if c < 32 || (ascii && c > 126 && c < 65536) { out.push("\\u${hex4(c)}") }
+        else if ascii && c >= 65536 {
+            let x = c - 65536
+            out.push("\\u${hex4(55296 + x / 1024)}\\u${hex4(56320 + x % 1024)}")
+        }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+}
+priv fn hex4(c: u32) -> str {
+    let d = "0123456789abcdef"
+    let out: str = ""
+    for shift in [4096u32, 256, 16, 1] {
+        let k = (c / shift % 16).to_u64()
+        out.push(cut(d, k, k + 1))
+    }
+    out
+}
+
+/// Escapes everything outside ASCII, as Python's `ascii()` does.
+priv fn ascii_text(s: str) -> str {
+    let out: str = ""
+    for c in chars(s) {
+        if c < 128 { std.text.push_scalar(mut out, c) }
+        else if c < 256 { out.push("\\x${cut(hex4(c), 2, 4)}") }
+        else if c < 65536 { out.push("\\u${hex4(c)}") }
+        else { out.push("\\U${hex4(c / 65536)}${hex4(c % 65536)}") }
+    }
+    out
+}
+
+// Field access.
+
+priv struct Scan { s: str, b: Vec<u8>, at: u64 = 0 }
+priv fn Scan.new(s: str) -> Scan { Scan { s: s.clone(), b: std.bytes.of_str(s) } }
+priv fn Scan.peek(c: Scan) -> u8 { if c.at < c.b.len() { c.b[c.at] } else { 0 } }
+priv fn Scan.ahead(c: Scan, n: u64) -> u8 { if c.at + n < c.b.len() { c.b[c.at + n] } else { 0 } }
+priv fn Scan.rest(c: Scan) -> str { cut(c.s, c.at, c.s.len()) }
+priv fn Scan.word(mut c: Scan) -> str {
+    let from = c.at
+    while c.at < c.b.len() && is_word(c.b[c.at]) { c.at = c.at + 1 }
+    cut(c.s, from, c.at)
+}
+
+/// Reads `name.key.0:2.{a,b}` and moves past it.
+priv fn Scan.path(mut c: Scan) -> Vec<str> {
+    let keys: Vec<str> = []
+    let first = c.word()
+    if first != "" { keys.push(first) }
+    while c.peek() == '.' {
+        let was = c.at
+        c.at = c.at + 1
+        if c.peek() == '{' {
+            let from = c.at
+            while c.at < c.b.len() && c.b[c.at] != '}' { c.at = c.at + 1 }
+            if c.at >= c.b.len() { c.at = was; break }
+            c.at = c.at + 1
+            keys.push(cut(c.s, from, c.at))
+            continue
+        }
+        let from = c.at
+        while c.at < c.b.len() && (is_word(c.b[c.at]) || c.b[c.at] == ':' || (c.b[c.at] == '-' && (c.at == from || c.b[c.at - 1] == ':') && std.text.is_ascii_digit(c.ahead(1)))) { c.at = c.at + 1 }
+        if c.at == from { c.at = was; break }
+        keys.push(cut(c.s, from, c.at))
+    }
+    keys
+}
+
+priv fn signed(s: str) -> Option<i64> {
+    let n = std.num.parse_i64(s) catch { _ => return .None }
+    .Some(n)
+}
+
+/// The part of a list `spec` (`a:b` or `a:b:c`) picks, as positions.
+priv fn slice_at(spec: str, len: u64) -> Vec<u64> {
+    let p = spec.split(":")
+    let n = len.to_i64()
+    let step = if p.len() > 2 { signed(p[2]) ?? 1 } else { 1 }
+    if step == 0 { return [] }
+    let from = if step > 0 { in_range(signed(p[0]) ?? 0, n, 0, n) } else { in_range(signed(p[0]) ?? n - 1, n, -1, n - 1) }
+    let to = if step > 0 { in_range(if p.len() > 1 { signed(p[1]) ?? n } else { n }, n, 0, n) } else if p.len() > 1 && signed(p[1]) is .Some(e) { in_range(e, n, -1, n - 1) } else { -1 }
+    let out: Vec<u64> = []
+    let i = from
+    while (step > 0 && i < to) || (step < 0 && i > to) {
+        out.push(i.to_u64())
+        i = i + step
+    }
+    out
+}
+
+priv fn in_range(x: i64, n: i64, lo: i64, hi: i64) -> i64 { std.num.clamp(if x < 0 { x + n } else { x }, lo, hi) }
+
+/// Follows `keys` from `at` on.
+priv fn dig(v: std.json.Value, keys: Vec<str>, at: u64) -> Option<std.json.Value> {
+    if at >= keys.len() { return if v.is_null() { .None } else { .Some(v.clone()) } }
+    let k = keys[at].clone()
+    if k.starts_with("{") {
+        let o = std.json.object()
+        for f in cut(k, 1, k.len() - 1).split(",") {
+            if dig(v, f.split("."), 0) is .Some(x) { o.push(f, x) }
+        }
+        return dig(std.json.ObjectBuilder.finish(move o), keys, at + 1)
+    }
+    if k == ":" {
+        let out: Vec<std.json.Value> = []
+        if v is .List { items } {
+            for i in 0..items.len() { if dig(items[i], keys, at + 1) is .Some(x) { out.push(x) } }
+        }
+        if v is .Object { values, .. } {
+            for i in 0..values.len() { if dig(values[i], keys, at + 1) is .Some(x) { out.push(x) } }
+        }
+        return .Some(vlist(out))
+    }
+    if v is .Object { .. } {
+        let .Some(x) = v.get_view(k) else { return .None }
+        return dig(x, keys, at + 1)
+    }
+    let whole = signed(k)
+    if !(whole is .Some(_)) && !k.contains(":") { return .None }
+    if v is .List { items } {
+        if whole is .Some(i) {
+            let at_i = if i < 0 { i + items.len().to_i64() } else { i }
+            if at_i < 0 || at_i.to_u64() >= items.len() { return .None }
+            return dig(items[at_i.to_u64()], keys, at + 1)
+        }
+        let out: Vec<std.json.Value> = []
+        for i in slice_at(k, items.len()) { if dig(items[i], keys, at + 1) is .Some(x) { out.push(x) } }
+        return .Some(vlist(out))
+    }
+    if v.is_null() { return .None }
+    let cs = chars(show_value(v))
+    if whole is .Some(i) {
+        let at_i = if i < 0 { i + cs.len().to_i64() } else { i }
+        if at_i < 0 || at_i.to_u64() >= cs.len() { return .None }
+        return dig(vstr(std.text.from_scalar(cs[at_i.to_u64()])), keys, at + 1)
+    }
+    let out: str = ""
+    for i in slice_at(k, cs.len()) { std.text.push_scalar(mut out, cs[i]) }
+    dig(vstr(out), keys, at + 1)
+}
+
+/// The value at a dotted path, or `None`. An empty path is everything.
+pub fn field(i: Info, path: str) -> Option<std.json.Value> {
+    let c = Scan.new(path)
+    let keys = c.path()
+    lookup(i, keys)
+}
+priv fn lookup(i: Info, keys: Vec<str>) -> Option<std.json.Value> {
+    if keys.len() == 0 { return .Some(i.value()) }
+    let .Some(v) = i.get(keys[0]) else { return .None }
+    dig(v, keys, 1)
+}
+
+priv fn as_number(v: Option<std.json.Value>) -> Option<f64> {
+    let .Some(x) = v else { return .None }
+    match x { .Str { value } => number(value), .Bool { value } => .Some(if value { 1.0 } else { 0.0 }), _ => x.as_f64() }
+}
+
+/// A calculated number. It keeps its `.0`, as it always has.
+priv fn vfloat(x: f64) -> std.json.Value {
+    let t: str = ""
+    std.text.push_f64_shortest(mut t, x)
+    if !t.contains(".") && !t.contains("e") && !t.contains("n") { t.push(".0") }
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+/// What one alternative of a field says, split into its parts.
+priv struct Part { negate: bool, keys: Vec<str>, name: str, maths: Vec<(str, str)>, date: str, other: Option<str>, swap: Option<str>, fallback: Option<str> }
+
+priv fn read_part(s: str) -> Option<Part> {
+    let c = Scan.new(s)
+    let p = Part { negate: false, keys: [], name: "", maths: [], date: "", other: .None, swap: .None, fallback: .None }
+    if c.peek() == '-' {
+        p.negate = true
+        c.at = 1
+    }
+    let from = c.at
+    p.keys = c.path()
+    p.name = cut(s, from, c.at)
+    while c.peek() == '+' || c.peek() == '-' || c.peek() == '*' {
+        let op = std.text.from_scalar(c.peek().to_u32())
+        c.at = c.at + 1
+        let start = c.at
+        if c.peek() == '-' { c.at = c.at + 1 }
+        while std.text.is_ascii_digit(c.peek()) || (c.peek() == '.' && std.text.is_ascii_digit(c.ahead(1)) && std.text.is_ascii_digit(c.b[std.num.max(c.at, 1) - 1])) { c.at = c.at + 1 }
+        if c.at == start || is_word(c.peek()) || (c.at == start + 1 && c.b[start] == '-') {
+            c.at = start
+            if c.peek() == '-' { c.at = c.at + 1 }
+            let _ = c.path()
+        }
+        p.maths.push((op, cut(s, start, c.at)))
+    }
+    if c.peek() == '>' {
+        c.at = c.at + 1
+        let start = c.at
+        while c.at < c.b.len() {
+            let x = c.b[c.at]
+            if x == '&' || x == '|' { break }
+            if x == ',' && c.b[c.at - 1] != '\\' { break }
+            c.at = c.at + 1
+        }
+        p.date = cut(s, start, c.at).replace("\\,", ",")
+        if p.date == "" { return .None }
+    }
+    if c.peek() == ',' { p.other = .Some(cut(s, c.at + 1, s.len())) }
+    if c.peek() == ',' { while c.at < c.b.len() && c.b[c.at] != '&' && c.b[c.at] != '|' { c.at = c.at + 1 } }
+    if c.peek() == '&' {
+        c.at = c.at + 1
+        let start = c.at
+        while c.at < c.b.len() && c.b[c.at] != '|' { c.at = c.at + 1 }
+        p.swap = .Some(cut(s, start, c.at))
+    }
+    if c.peek() == '|' {
+        p.fallback = .Some(cut(s, c.at + 1, s.len()))
+        c.at = s.len()
+    }
+    if c.at < c.b.len() { return .None }
+    .Some(p)
+}
+
+priv fn part_value(i: Info, p: Part, file: bool) -> Option<std.json.Value> {
+    let v = lookup(i, p.keys)
+    if p.negate { v = as_number(v).map({ move x => vfloat(0.0 - x) }) }
+    if p.maths.len() > 0 {
+        let .Some(x) = as_number(v) else { return .None }
+        for m in p.maths {
+            let minus = m.1.starts_with("-")
+            let t: str = if minus { cut(m.1, 1, m.1.len()) } else { m.1.clone() }
+            let found = number(t)
+            if found is .None { found = as_number(field(i, t)) }
+            let .Some(y) = found else { return .None }
+            if minus { y = 0.0 - y }
+            x = if m.0 == "+" { x + y } else if m.0 == "-" { x - y } else { x * y }
+        }
+        v = .Some(vfloat(x))
+    }
+    if p.date != "" {
+        let .Some(d) = v else { return .None }
+        let secs = match d { .Str { value } => day_secs(value), _ => d.as_f64().map({ move x => x.floor().to_i64() }) }
+        let .Some(t) = secs else { return .None }
+        v = .Some(vstr(date_text(t, p.date)))
+    }
+    if file && v is .Some(.Str { value }) && value == "" { return .None }
+    v
+}
+
+// Conversions.
+
+priv fn put_padded(s: str, spec: Spec, zero: bool) -> str {
+    let left = spec.flags.contains("-")
+    if !left && zero && spec.flags.contains("0") {
+        let neg = s.starts_with("-") || s.starts_with("+")
+        let sign = if neg { cut(s, 0, 1) } else { "" }
+        let body = if neg { cut(s, 1, s.len()) } else { s.clone() }
+        return "$sign${pad(body, spec.width.saturating_sub(sign.len()), false, "0")}"
+    }
+    pad(s, spec.width, left, " ")
+}
+priv fn put_text(s: str, spec: Spec) -> str {
+    let t = if spec.prec is .Some(n) { head_chars(s, n) } else { s.clone() }
+    put_padded(t, spec, false)
+}
+priv fn put_number(x: f64, spec: Spec) -> str {
+    let prec = spec.prec ?? 6
+    let body: str = match spec.kind {
+        "d" | "i" | "u" => pad(fixed(x.trunc().abs(), 0), spec.prec ?? 0, false, "0")
+        "f" | "F" => fixed(x.abs(), prec)
+        "e" | "E" => sci(x.abs(), prec)
+        "g" | "G" => {
+            let p = if prec == 0 { 1u64 } else { prec }
+            let e = if x == 0.0 { 0.0 } else { std.f64.log10(x.abs()).floor() }
+            let t = if e < -4.0 || e >= p.to_f64() { sci(x.abs(), p - 1) } else { fixed(x.abs(), (p.to_f64() - 1.0 - e).to_u64()) }
+            if t.contains(".") && !t.contains("e") {
+                while t.ends_with("0") { t = cut(t, 0, t.len() - 1) }
+                if t.ends_with(".") { t = cut(t, 0, t.len() - 1) }
+            }
+            t
+        }
+        _ => {
+            let n = x.trunc().abs().to_u64()
+            let base = if spec.kind == "o" { 8u64 } else { 16 }
+            let out: str = ""
+            loop {
+                let k = n % base
+                out = "${cut("0123456789abcdef", k, k + 1)}$out"
+                n = n / base
+                if n == 0 { break }
+            }
+            if spec.flags.contains("#") { "${if base == 8 { "0o" } else { "0x" }}$out" } else { out }
+        }
+    }
+    if spec.kind == "X" || spec.kind == "E" || spec.kind == "G" { body = std.text.ascii_upper_str(body) }
+    let sign = if x < 0.0 { "-" } else if spec.flags.contains("+") { "+" } else if spec.flags.contains(" ") { " " } else { "" }
+    put_padded("$sign$body", spec, true)
+}
+priv fn sci(x: f64, prec: u64) -> str {
+    let t = std.text.fmt_f64_sci(x, prec)
+    // Two digits of exponent, with its sign.
+    let at = t.find_sub_in(0, t.len(), "e") ?? return t
+    let e = cut(t, at + 1, t.len())
+    let neg = e.starts_with("-")
+    if neg || e.starts_with("+") { e = cut(e, 1, e.len()) }
+    "${cut(t, 0, at)}e${if neg { "-" } else { "+" }}${pad(e, 2, false, "0")}"
+}
+
+priv fn as_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(show_value(items[i])) } } else { out.push(show_value(v)) }
+    out
+}
+
+priv fn clean(s: str, n: Naming) -> str {
+    if !n.file { s.clone() } else if n.unix && !n.restrict { s.replace("/", "⧸").replace("\0", "") } else { safe_part(s, n.restrict) }
+}
+
+priv fn put_field(i: Info, inner: str, spec: Spec, n: Naming) -> str fails { Oops } {
+    let na = n.na.clone()
+    let value: Option<std.json.Value> = .None
+    let name = ""
+    let swap: Option<str> = .None
+    let todo: Option<str> = .Some(inner.clone())
+    while todo is .Some(text) {
+        let part = read_part(text) ?? break
+        if part.fallback is .Some(f) { na = f.clone() }
+        value = part_value(i, part, n.file)
+        name = part.name.clone()
+        swap = part.swap.clone()
+        todo = if value is .None { part.other.clone() } else { .None }
+    }
+    if n.exec {
+        if !"difq".contains(spec.kind) { fail oops("%(...)${spec.kind} isn't safe in a command. Use %(...)q, which adds the quotes") }
+        for c in "\"' \n\t;&|^$%*<>{}()[]`#\\".chars() {
+            if na.contains(std.text.from_scalar(c)) { fail oops("the default \"$na\" isn't safe in a command") }
+        }
+    }
+    if value is .Some(v) && swap is .Some(s) { value = .Some(vstr(s.replace("{}", show_value(v)).replace("{0}", show_value(v)))) }
+    let .Some(v) = value else { return clean(na, n) }
+
+    // These three count upwards and look best lined up.
+    if spec.kind == "s" && spec.width == 0 && spec.flags == "" && v is .Number { value: num } && !num.text.contains(".") {
+        let wide = match name {
+            "playlist_index" => i.str("__last_playlist_index").len()
+            "playlist_autonumber" => i.str("n_entries").len()
+            "autonumber" => if i.has("__autonumber_size") { i.int("__autonumber_size") } else { 5u64 }
+            _ => 0
+        }
+        if wide > 0 { return pad(num.text, wide, false, "0") }
+    }
+    let text = show_value(v)
+    let hash = spec.flags.contains("#")
+    let plus = spec.flags.contains("+")
+    match spec.kind {
+        "s" => put_text(clean(text, n), spec)
+        "l" => put_text(clean(std.text.join(as_list(v), if hash { "\n" } else { ", " }), n), spec)
+        "j" => put_text(clean(json_text(v, !plus, if hash { 4 } else { 0 }), n), spec)
+        "h" => put_text(clean(html_text(text), n), spec)
+        "q" => {
+            let parts: Vec<str> = if hash { as_list(v).map { x => shell_quote(x) } } else { [shell_quote(text)] }
+            put_text(clean(std.text.join(parts, " "), n), spec)
+        }
+        "B" => {
+            let cap = spec.prec ?? text.len()
+            let t = cut(text, 0, text.floor_char_boundary(std.num.min(cap, text.len())))
+            put_padded(clean(t, n), Spec { flags: spec.flags.clone(), width: spec.width.saturating_sub(t.len() - char_count(t)), prec: .None, kind: "s" }, false)
+        }
+        "U" => put_text(clean(text, n), spec)
+        "S" => put_text(safe_part(text, hash || n.restrict), spec)
+        "D" => {
+            let .Some(x) = as_number(.Some(v)) else { return clean(na, n) }
+            clean(unit_text(x, if hash { 1024.0 } else { 1000.0 }, spec.prec ?? 0, ""), n)
+        }
+        "c" => put_text(clean(head_chars(text, 1), n), spec)
+        "r" => put_text(clean(repr(v), n), spec)
+        "a" => put_text(clean(ascii_text(repr(v)), n), spec)
+        _ => {
+            let .Some(x) = as_number(.Some(v)) else { return clean(na, n) }
+            put_number(x, spec)
+        }
+    }
+}
+
+/// Adds the fields that are worked out from others.
+pub fn derived(i: Info, file: bool) -> Info {
+    let out = i.clone()
+    if i.num("duration") is .Some(d) { out.put("duration_string", vstr(span_text(d, if file { "-" } else { ":" }))) }
+    if !i.has("resolution") && resolution(i, "") != "" { out.put("resolution", vstr(resolution(i, ""))) }
+    out
+}
+
+/// Fills a template.
+pub fn fill(template: str, info: Info, n: Naming) -> str fails { Oops } {
+    let i = derived(info, n.file)
+    let out: str = ""
+    let b: [u8] = template
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < b.len() {
+        if b[at] != '%' { at = at + 1; continue }
+        out.push(cut(template, from, at))
+        from = at
+        if at + 1 < b.len() && b[at + 1] == '%' {
+            out.push("%")
+            at = at + 2
+            from = at
+            continue
+        }
+        if at + 1 < b.len() && b[at + 1] == '(' {
+            let .Some(close) = template.find_sub_in(at, b.len(), ")") else { fail oops("a \"%(\" in \"$template\" is never closed") }
+            let k = close + 1
+            let flags: str = ""
+            while k < b.len() && (b[k] == '#' || b[k] == '0' || b[k] == '-' || b[k] == '+' || b[k] == ' ') {
+                flags.push(std.text.from_scalar(b[k].to_u32()))
+                k = k + 1
+            }
+            let w = k
+            while k < b.len() && std.text.is_ascii_digit(b[k]) { k = k + 1 }
+            let width = digits(cut(template, w, k)) ?? 0
+            let prec: Option<u64> = .None
+            if k < b.len() && b[k] == '.' {
+                let p = k + 1
+                k = p
+                while k < b.len() && std.text.is_ascii_digit(b[k]) { k = k + 1 }
+                prec = .Some(digits(cut(template, p, k)) ?? 0)
+            }
+            if k < b.len() && !"diouxXeEfFgGcrsaljhqBUDS".contains(cut(template, k, std.num.min(k + 1, next_char(template, k + 1)))) || k >= b.len() {
+                fail oops("\"${cut(template, at, std.num.min(next_char(template, k + 1), b.len()))}\" needs a conversion after it, such as the s in %(title)s")
+            }
+            let spec = Spec { flags, width: std.num.min(width, 4096), prec, kind: cut(template, k, k + 1) }
+            out.push(put_field(i, cut(template, at + 2, close), spec, n)?)
+            at = k + 1
+            from = at
+            continue
+        }
+        at = at + 1
+    }
+    out.push(cut(template, from, b.len()))
+    if n.file && out.contains("..") { stay_put(template, out) } else { out }
+}
+/// Only the person's own template may go up a folder, never a video's title.
+priv fn stay_put(template: str, path: str) -> str {
+    let mine = template.split("/")
+    let got = path.split("/")
+    for k in 0..got.len() { if got[k] == ".." && !(mine.len() == got.len() && mine[k] == "..") { got[k] = "__" }
+        // Windows drops dots and spaces from the end of a name, and then can't find the file.
+        else if on_windows() && got[k] != "." && got[k] != ".." {
+            let was = got[k].len()
+            while got[k].ends_with(".") || got[k].ends_with(" ") { got[k] = cut(got[k], 0, got[k].len() - 1) }
+            if was > 0 && got[k] == "" { got[k] = "_" }
+        }
+    }
+    std.text.join(got, "/")
+}
+
+priv fn next_char(s: str, at: u64) -> u64 {
+    let k = at
+    while k < s.len() && !s.is_char_boundary(k) { k = k + 1 }
+    std.num.min(k, s.len())
+}
+
+/// `1920x1080`, `1080p`, `audio only`, or `none_text`.
+pub fn resolution(f: Info, none_text: str) -> str {
+    if f.str("vcodec") == "none" && f.str("acodec") != "none" { return "audio only" }
+    if f.has("resolution") { return f.str("resolution") }
+    let w = f.int("width")
+    let h = f.int("height")
+    if w > 0 && h > 0 { "${w}x$h" } else if h > 0 { "${h}p" } else if w > 0 { "${w}x?" } else { none_text.clone() }
+}
+
+/// Replaces a leading `~` and `$NAME` with what the environment says; unknown names stay.
+pub fn expand_env(s: str) -> str needs { std.sys.Env } {
+    let t = slashed(s)
+    if t == "~" || t.starts_with("~/") { t = "${home()}${cut(t, 1, t.len())}" }
+    if !t.contains("$") { return t }
+    let b: [u8] = t.clone()
+    let out: str = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < b.len() {
+        if b[at] != '$' { at = at + 1; continue }
+        out.push(cut(t, from, at))
+        from = at
+        if at + 1 < b.len() && b[at + 1] == '$' { out.push("$"); at = at + 2; from = at; continue }
+        let braces = at + 1 < b.len() && b[at + 1] == '{'
+        let lo = if braces { at + 2 } else { at + 1 }
+        let hi = lo
+        while hi < b.len() && b[hi] < 128 && is_word(b[hi]) { hi = hi + 1 }
+        let end = if braces { hi + 1 } else { hi }
+        if hi > lo && (!braces || (hi < b.len() && b[hi] == '}')) && std.sys.Env.var(cut(t, lo, hi)) is .Some(v) {
+            out.push(slashed(v))
+            at = end
+            from = at
+        } else { at = at + 1 }
+    }
+    out.push(cut(t, from, b.len()))
+    out
+}

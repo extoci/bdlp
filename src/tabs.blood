@@ -1,0 +1,762 @@
+/// Lists of videos on YouTube: playlists, channels, feeds, mixes, searches and notifications.
+namespace bdlp
+
+/// The rest of a list, fetched as it's needed.
+pub struct Feed {
+    /// Entries nobody has taken yet.
+    ready: Vec<Info>,
+    /// What to send for the next page; `None` at the end.
+    next: Option<Info> = .None,
+    /// `browse`, `search`, `mix` or `bell` (notifications).
+    kind: str = "browse", client: str = "web",
+    cfg: std.json.Value = .Null, who: Badge = Badge {},
+    /// Tokens already followed, because YouTube sometimes goes in circles.
+    seen: Set<str>,
+    /// A mix's id and last video.
+    list: str = "", last: str = "",
+    /// Entries still allowed, for `ytsearch5:`.
+    left: Option<u64> = .None,
+}
+pub fn Feed.of(move xs: Vec<Info>) -> Feed { Feed { ready: xs, seen: Set.new() } }
+
+/// A pointer to something to look at later.
+pub fn link_to(url: str, id: str, title: str) -> Info {
+    let i = Info.new()
+    i.put("_type", vstr("url"))
+    i.put("url", vstr(url))
+    i.text("id", id)
+    i.text("title", title)
+    i.put("ie_key", vstr(if url.contains("/watch?v=") || url.contains("/shorts/") { "Youtube" } else { "YoutubeTab" }))
+    i
+}
+priv fn on(v: std.json.Value, path: str) -> bool { (jat(v, path) ?? std.json.Value.Null).as_bool() ?? false }
+
+priv const LINKS: str = "navigationEndpoint.commandMetadata.webCommandMetadata.url navigationEndpoint.browseEndpoint.canonicalBaseUrl"
+
+priv fn person(mut i: Info, name: str, id: str, handle: str) {
+    i.text("channel", name)
+    i.text("uploader", name)
+    i.text("channel_id", id)
+    if id != "" { i.put("channel_url", vstr("https://www.youtube.com/channel/$id")) }
+    i.text("uploader_id", handle)
+    if handle != "" { i.put("uploader_url", vstr("https://www.youtube.com/$handle")) }
+}
+
+/// A video as listed by the older kind of list items.
+priv fn video_item(r: std.json.Value, dates: bool, now: i64) -> Option<Info> {
+    let id = jstr(r, "videoId")
+    if id == "" { return .None }
+    let reel = first_at(r, "navigationEndpoint.reelWatchEndpoint.overlay.reelPlayerOverlayRenderer.reelPlayerHeaderSupportedRenderers.reelPlayerHeaderRenderer") ?? std.json.Value.Null
+    let title = words_at(r, "title headline")
+    if title == "" { title = words_at(reel, "reelTitleText") }
+    let style = str_at(r, "thumbnailOverlays.*.thumbnailOverlayTimeStatusRenderer.style")
+    let short = style == "SHORTS" || str_at(r, LINKS).contains("/shorts/")
+    let i = link_to(if short { "https://www.youtube.com/shorts/$id" } else { "https://www.youtube.com/watch?v=$id" }, id, title)
+    i.text("description", words_at(r, "descriptionSnippet detailedMetadataSnippets.*.snippetText"))
+    let secs = number(jstr(r, "lengthSeconds"))
+    if secs is .None { secs = duration_text(words_at(r, "lengthText thumbnailOverlays.*.thumbnailOverlayTimeStatusRenderer.text")) }
+    if secs is .None { secs = duration_text(rx_first("(?i)ago\\s+([a-z0-9 ,]+?)(?:\\s+[0-9,]+\\s+views)?(?:\\s+-\\s+play\\s+short)?$", jstr(r, "title.accessibility.accessibilityData.label"))) }
+    if secs is .Some(x) { i.put("duration", vnum(x)) }
+    let cid = channel_id(str_at(r, "shortBylineText.runs.*.navigationEndpoint.browseEndpoint.browseId"))
+    if cid == "" { cid = channel_id(str_at(reel, "channelNavigationEndpoint.browseEndpoint.browseId")) }
+    let name = words_at(r, "ownerText shortBylineText")
+    if name == "" { name = words_at(reel, "channelTitleText") }
+    person(mut i, name, cid, handle_of(str_at(r, "shortBylineText.runs.*.navigationEndpoint.commandMetadata.webCommandMetadata.url shortBylineText.runs.*.navigationEndpoint.browseEndpoint.canonicalBaseUrl")))
+    i.put("thumbnails", vlist(pictures(r, "thumbnail.thumbnails.*").map { p => p.value() }))
+    let bs = if jat(r, "badges") is .Some(b) { badges(b) } else { [] }
+    let said = words_at(r, "publishedTimeText videoInfo")
+    if said == "" { said = words_at(reel, "timestampText") }
+    let start = jnum(r, "upcomingEventData.startTime")
+    let live = if start > 0 { "is_upcoming" } else if std.text.ascii_lower_str(said).contains("streamed") { "was_live" } else if style == "LIVE" || bs.contains("live") { "is_live" } else { "" }
+    i.count("release_timestamp", start)
+    i.text("live_status", live)
+    if dates && said_time(said, now) is .Some(t) { i.put("timestamp", vsigned(t)) }
+    let views = words_at(r, "viewCountText shortViewCountText videoInfo")
+    let n = if std.text.ascii_lower_str(views).contains("no views") { Option<u64>.Some(0) } else { count_text(rx_first("^\\s*([0-9][0-9.,]*\\s*[KMBkmb]?)", views)) }
+    put_num(mut i, if live == "is_live" || live == "is_upcoming" { "concurrent_view_count" } else { "view_count" }, n)
+    i.text("availability", if bs.contains("public") { "public" } else if bs.contains("private") { "private" } else if bs.contains("premium") { "premium_only" } else if bs.contains("members") { "subscriber_only" } else if bs.contains("unlisted") { "unlisted" } else { "" })
+    if jat(r, "ownerBadges") is .Some(b) && badges(b).contains("verified") { i.put("channel_is_verified", vbool(true)) }
+    .Some(i)
+}
+
+priv fn channel_item(r: std.json.Value) -> Option<Info> {
+    let id = channel_id(jstr(r, "channelId"))
+    if id == "" { return .None }
+    let title = words_at(r, "title")
+    let i = link_to("https://www.youtube.com/channel/$id", id, title)
+    let handle = handle_of(str_at(r, LINKS))
+    let fans = words_at(r, "subscriberCountText")
+    if handle == "" && fans.starts_with("@") { handle = fans.clone() }
+    person(mut i, title, id, handle)
+    let n = count_text(rx_first("^([0-9][0-9.,]*\\s*[KMB]?)", fans))
+    let m = count_text(rx_first("^([0-9][0-9.,]*\\s*[KMB]?)", words_at(r, "videoCountText")))
+    if n is .Some(_) { put_num(mut i, "channel_follower_count", n); put_num(mut i, "playlist_count", m) } else { put_num(mut i, "channel_follower_count", m) }
+    i.put("thumbnails", vlist(pictures(r, "thumbnail.thumbnails.*").map { p => p.value() }))
+    i.text("description", words_at(r, "descriptionSnippet"))
+    if jat(r, "ownerBadges") is .Some(b) && badges(b).contains("verified") { i.put("channel_is_verified", vbool(true)) }
+    .Some(i)
+}
+
+/// A video or playlist as listed by the newer kind of list items.
+priv fn lockup_item(r: std.json.Value, dates: bool, now: i64) -> Option<Info> {
+    let id = jstr(r, "contentId")
+    let kind = jstr(r, "contentType")
+    if id == "" { return .None }
+    let video = kind == "LOCKUP_CONTENT_TYPE_VIDEO"
+    if !video && !" LOCKUP_CONTENT_TYPE_PLAYLIST LOCKUP_CONTENT_TYPE_PODCAST LOCKUP_CONTENT_TYPE_SHOW LOCKUP_CONTENT_TYPE_COURSE ".contains(" $kind ") { return .None }
+    let m = "metadata.lockupMetadataViewModel"
+    let i = link_to(if video { "https://www.youtube.com/watch?v=$id" } else { "https://www.youtube.com/playlist?list=$id" }, id, jstr(r, "$m.title.content"))
+    let pics = if video { "contentImage.thumbnailViewModel.image.sources.*" } else { "contentImage.collectionThumbnailViewModel.primaryThumbnail.thumbnailViewModel.image.sources.*" }
+    i.put("thumbnails", vlist(pictures(r, pics).map { p => p.value() }))
+    let marks = all_at(r, "contentImage.thumbnailViewModel.overlays.*.thumbnailBottomOverlayViewModel.badges.*.thumbnailBadgeViewModel")
+    marks.append_move(all_at(r, "contentImage.thumbnailViewModel.overlays.*.thumbnailOverlayBadgeViewModel.thumbnailBadges.*.thumbnailBadgeViewModel"))
+    let long = ""
+    let live = false
+    for b in marks {
+        if long == "" { long = std.text.ascii_lower_str(jstr(b, "text")) }
+        if jstr(b, "badgeStyle") == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE" { live = true }
+    }
+    if duration_text(long) is .Some(x) { i.put("duration", vnum(x)) }
+    let c = "$m.metadata.contentMetadataViewModel.metadataRows.*"
+    let by = "onTap.innertubeCommand.browseEndpoint"
+    for p in all_at(r, "$c.metadataParts.*.text") {
+        if jstr(p, "commandRuns.0.$by.browseId") == "" { continue }
+        person(mut i, jstr(p, "content"), channel_id(jstr(p, "commandRuns.0.$by.browseId")), handle_of(jstr(p, "commandRuns.0.$by.canonicalBaseUrl")))
+        break
+    }
+    let people = all_at(r, "$m.image.avatarStackViewModel.rendererContext.commandContext.onTap.innertubeCommand.showDialogCommand.panelLoadingStrategy.inlineContent.dialogViewModel.customContent.listViewModel.listItems.*.listItemViewModel.title")
+    if people.len() > 0 {
+        i.put("creators", vstrs(people.map { p => jstr(p, "content") }))
+        if !i.has("channel") { person(mut i, jstr(people[0], "content"), channel_id(jstr(people[0], "commandRuns.0.$by.browseId")), handle_of(jstr(people[0], "commandRuns.0.$by.canonicalBaseUrl"))) }
+    }
+    let said = ""
+    for row in all_at(r, c) {
+        let parts = all_at(row, "metadataParts.*")
+        if parts.len() == 0 || jat(parts[parts.len() - 1], "accessibilityLabel") is .None { continue }
+        said = std.text.ascii_lower_str(jstr(parts[parts.len() - 1], "text.content"))
+        if parts.len() == 2 { put_num(mut i, "view_count", count_text(rx_first("^([0-9][0-9.,]*\\s*[KMB]?)", jstr(parts[0], "text.content")))) }
+        break
+    }
+    if dates && said_time(said, now) is .Some(t) { i.put("timestamp", vsigned(t)) }
+    i.text("live_status", if long == "upcoming" { "is_upcoming" } else if live { "is_live" } else if said.contains("streamed") { "was_live" } else { "" })
+    for b in all_at(r, "$c.badges.*.badgeViewModel") { if jstr(b, "badgeStyle") == "BADGE_MEMBERS_ONLY" { i.put("availability", vstr("subscriber_only")) } }
+    .Some(i)
+}
+
+priv fn short_item(r: std.json.Value) -> Option<Info> {
+    let id = str_at(r, "onTap.innertubeCommand.reelWatchEndpoint.videoId")
+    if id == "" { return .None }
+    let title = jstr(r, "overlayMetadata.primaryText.content")
+    if title == "" { title = rx_first("^(.+), (?:[0-9.,]+(?:[KM]| million)?|No) views? - play Short$", jstr(r, "accessibilityText")) }
+    let i = link_to("https://www.youtube.com/shorts/$id", id, title)
+    put_num(mut i, "view_count", count_text(rx_first("^([0-9][0-9.,]*\\s*[KMB]?)", jstr(r, "overlayMetadata.secondaryText.content"))))
+    i.put("thumbnails", vlist(pictures(r, "thumbnailViewModel.thumbnailViewModel.image.sources.*").map { p => p.value() }))
+    .Some(i)
+}
+
+priv fn song_item(r: std.json.Value) -> Option<Info> {
+    let id = jstr(r, "playlistItemData.videoId")
+    if id != "" { return .Some(link_to("https://music.youtube.com/watch?v=$id", id, jstr(r, "flexColumns.0.musicResponsiveListItemFlexColumnRenderer.text.runs.0.text"))) }
+    let list = jstr(r, "navigationEndpoint.watchEndpoint.playlistId")
+    if list != "" { return .Some(link_to("https://music.youtube.com/playlist?list=$list", list, "")) }
+    let page = jstr(r, "navigationEndpoint.browseEndpoint.browseId")
+    if page != "" { .Some(link_to("https://music.youtube.com/browse/$page", page, "")) } else { .None }
+}
+
+/// Videos and lists in a community post.
+priv fn post_items(r: std.json.Value, mut out: Vec<Info>, dates: bool, now: i64) {
+    let post = first_at(r, "post.backstagePostRenderer") ?? return
+    let seen = ""
+    if jat(post, "backstageAttachment.videoRenderer") is .Some(v) && video_item(v, dates, now) is .Some(i) { seen = i.str("id"); out.push(i) }
+    let list = jstr(post, "backstageAttachment.playlistRenderer.playlistId")
+    if list != "" { out.push(link_to("https://www.youtube.com/playlist?list=$list", list, "")) }
+    for run in all_at(post, "contentText.runs.*.navigationEndpoint.urlEndpoint.url") {
+        let u = run.as_str() ?? ""
+        let id = youtube_id(if u.contains("/redirect?") { param(u, "q") } else { u }) ?? ""
+        if id != "" && id != seen { out.push(link_to("https://www.youtube.com/watch?v=$id", id, "")) }
+    }
+}
+
+/// What to send for the page after this one, if `v` says there is one.
+pub fn follow(v: std.json.Value) -> Option<Info> {
+    let q = Info.new()
+    let old = first_at(v, "continuations.0.nextContinuationData continuation.reloadContinuationData")
+    if old is .Some(c) && jstr(c, "continuation") != "" {
+        q.put("continuation", vstr(jstr(c, "continuation")))
+        let t = Info.new()
+        t.text("clickTrackingParams", jstr(c, "clickTrackingParams"))
+        if t.has("clickTrackingParams") { q.put("clickTracking", t.value()) }
+        return .Some(q)
+    }
+    for p in ["continuationEndpoint", "button.buttonRenderer.command", "continuationCommand.innertubeCommand"] {
+        let .Some(e) = first_at(v, p) else { continue }
+        let all = all_at(e, "commandExecutorCommand.commands.*")
+        all.push(e)
+        for c in all {
+            let token = jstr(c, "continuationCommand.token")
+            if token == "" { continue }
+            q.put("continuation", vstr(token))
+            if jstr(c, "clickTrackingParams") != "" { let t = Info.new(); t.put("clickTrackingParams", vstr(jstr(c, "clickTrackingParams"))); q.put("clickTracking", t.value()) }
+            return .Some(q)
+        }
+    }
+    .None
+}
+
+/// Takes the entries out of a list item, or out of a container of them.
+priv fn harvest(v: std.json.Value, mut out: Vec<Info>, mut next: Option<Info>, dates: bool, now: i64) {
+    let .Object { keys, values } = v else { return }
+    for k in 0..keys.len() {
+        let r: std.json.Value = values[k].clone()
+        let got: Option<Info> = .None
+        let title = words_at(r, "title")
+        match keys[k] {
+            "videoRenderer" | "gridVideoRenderer" | "playlistVideoRenderer" | "playlistPanelVideoRenderer" | "reelItemRenderer" => { got = video_item(r, dates, now) }
+            "channelRenderer" | "gridChannelRenderer" => { got = channel_item(r) }
+            "lockupViewModel" => { got = lockup_item(r, dates, now) }
+            "shortsLockupViewModel" => { got = short_item(r) }
+            "musicResponsiveListItemRenderer" => { got = song_item(r) }
+            "backstagePostThreadRenderer" => post_items(r, mut out, dates, now)
+            "playlistRenderer" | "gridPlaylistRenderer" | "showRenderer" | "gridShowRenderer" => {
+                let id = jstr(r, "playlistId")
+                let u = str_at(r, LINKS)
+                if id != "" { got = .Some(link_to("https://www.youtube.com/playlist?list=$id", id, title)) }
+                else if u != "" { got = .Some(link_to(resolve("https://www.youtube.com/", u), "", title)) }
+            }
+            "hashtagTileRenderer" => {
+                let u = jstr(r, "onTapCommand.commandMetadata.webCommandMetadata.url")
+                if u != "" { got = .Some(link_to(resolve("https://www.youtube.com/", u), "", words_at(r, "hashtag"))) }
+            }
+            "shelfRenderer" => {
+                let u = jstr(r, "endpoint.commandMetadata.webCommandMetadata.url")
+                if u != "" { out.push(link_to(resolve("https://www.youtube.com/", u), "", title)) }
+                for g in all_at(r, "content.gridRenderer") { inside(g, mut out, mut next, dates, now) }
+                for g in all_at(r, "content.expandedShelfContentsRenderer") { inside(g, mut out, mut next, dates, now) }
+            }
+            "reportHistorySectionRenderer" | "reportHistoryTableRowRenderer" => {
+                for u in every(r, "webCommandMetadata") { if youtube_id(resolve("https://www.youtube.com", jstr(u, "url"))) is .Some(id) { out.push(link_to("https://www.youtube.com/watch?v=$id", id, "")) } }
+            }
+            "richItemRenderer" => { if jat(r, "content") is .Some(c) { harvest(c, mut out, mut next, dates, now) } }
+            "itemSectionRenderer" | "musicShelfRenderer" | "musicShelfContinuation" | "playlistVideoListRenderer" | "playlistVideoListContinuation" | "gridRenderer" | "gridContinuation"
+                | "reelShelfRenderer" | "richGridRenderer" | "itemSectionContinuation" | "sectionListContinuation" | "sectionListRenderer" => inside(r, mut out, mut next, dates, now)
+            "continuationItemRenderer" | "continuationItemViewModel" => { if next is .None { next = follow(r) } }
+            _ => ()
+        }
+        if got is .Some(i) { out.push(i) }
+    }
+}
+priv fn inside(v: std.json.Value, mut out: Vec<Info>, mut next: Option<Info>, dates: bool, now: i64) {
+    for x in all_at(v, "contents.*") { harvest(x, mut out, mut next, dates, now) }
+    for x in all_at(v, "items.*") { harvest(x, mut out, mut next, dates, now) }
+    if next is .None { next = follow(v) }
+}
+
+/// Fetches the next page of `f` into `f.ready`. False when there are no more.
+pub fn Tube.more(t: Tube, mut f: Feed) -> bool needs { std.sys.Host } fails { Oops } {
+    let .Some(ask) = f.next.take() else { return false }
+    if f.left is .Some(n) && n == 0 { return false }
+    let .Some(c) = client(f.client) else { return false }
+    let dates = t.args.contains("approximate_date")
+    let now = now_secs()
+    if f.kind != "mix" {
+        let token = "${ask.str("continuation")}${ask.str("ctoken")}"
+        if token != "" && f.seen.contains(token) { t.net.debug("YouTube's list goes in circles; assuming that's all"); return false }
+        f.seen.insert(token)
+    }
+    let got: Vec<Info> = []
+    if f.kind == "mix" {
+        let v = t.call("next", ask, c, f.cfg, f.who, "contents")?
+        if v is .Object { .. } { mix_page(v, mut f, mut got, dates, now) }
+    } else if f.kind == "bell" {
+        let v = t.call("notification/get_notification_menu", ask, c, f.cfg, f.who, "actions")?
+        let items = all_at(v, "actions.0.openPopupAction.popup.multiPageMenuRenderer.sections.0.multiPageMenuNotificationSectionRenderer.items.*")
+        items.append_move(all_at(v, "actions.0.appendContinuationItemsAction.continuationItems.*"))
+        for x in items {
+            let more = jstr(x, "continuationItemRenderer.continuationEndpoint.getNotificationMenuEndpoint.ctoken")
+            if more != "" { let q = Info.new(); q.put("ctoken", vstr(more)); f.next = .Some(q) }
+            let .Some(r) = jat(x, "notificationRenderer") else { continue }
+            let id = jstr(r, "navigationEndpoint.watchEndpoint.videoId")
+            let ch = channel_id(jstr(r, "navigationEndpoint.browseEndpoint.browseId"))
+            let post = rx_first("/post/(.+)", jstr(r, "navigationEndpoint.browseEndpoint.canonicalBaseUrl"))
+            if id == "" && (ch == "" || post == "") { continue }
+            let name = jstr(r, "contextualMenu.menuRenderer.items.1.menuServiceItemRenderer.text.runs.1.text")
+            let said = words_at(r, "shortMessage").replace("\u{ad}", "")
+            let at = said.find_sub_in(std.num.min(name.len(), said.len()), said.len(), ": ")
+            let i = link_to(if id != "" { "https://www.youtube.com/watch?v=$id" } else { "https://www.youtube.com/channel/$ch/community?lb=$post" }, id, if at is .Some(k) { cut(said, k + 2, said.len()) } else { "" })
+            person(mut i, name, ch, "")
+            i.put("thumbnails", vlist(pictures(r, "videoThumbnail.thumbnails.*").map { p => p.value() }))
+            if dates && said_time(words_at(r, "sentTimeText"), now) is .Some(s) { i.put("timestamp", vsigned(s)) }
+            got.push(i)
+        }
+    } else {
+        let need = if f.kind == "search" { "contents onResponseReceivedCommands continuationContents" } else { "continuationContents onResponseReceivedActions onResponseReceivedEndpoints responseContext.serviceTrackingParams" }
+        let v = t.call(f.kind, ask, c, f.cfg, f.who, need)?
+        // The next page may need the visitor id from this one.
+        let seen_as = str_at(v, "responseContext.visitorData")
+        if seen_as != "" { f.who.visitor = seen_as }
+        let next: Option<Info> = .None
+        let before = got.len()
+        for p in ["contents.twoColumnSearchResultsRenderer.primaryContents.sectionListRenderer", "contents.tabbedSearchResultsRenderer.tabs.0.tabRenderer.content.sectionListRenderer"] {
+            for x in all_at(v, p) { inside(x, mut got, mut next, dates, now) }
+        }
+        for p in ["onResponseReceivedActions", "onResponseReceivedEndpoints", "onResponseReceivedCommands"] {
+            for x in all_at(v, "$p.*.appendContinuationItemsAction.continuationItems.*") { harvest(x, mut got, mut next, dates, now) }
+            for x in all_at(v, "$p.*.reloadContinuationItemsCommand.continuationItems.*") { harvest(x, mut got, mut next, dates, now) }
+        }
+        if got.len() == before && jat(v, "continuationContents") is .Some(x) { harvest(x, mut got, mut next, dates, now) }
+        f.next = next
+    }
+    if f.left is .Some(n) {
+        while got.len() > n { let _ = got.pop() ?? break }
+        f.left = .Some(n - got.len())
+    }
+    let some = got.len() > 0
+    f.ready.append_move(got)
+    some || (f.next is .Some(_))
+}
+
+/// One page of a mix, which YouTube makes up as you go.
+priv fn mix_page(v: std.json.Value, mut f: Feed, mut out: Vec<Info>, dates: bool, now: i64) {
+    let list = first_at(v, "contents.twoColumnWatchNextResults.playlist.playlist") ?? return
+    let all: Vec<Info> = []
+    for r in all_at(list, "contents.*.playlistPanelVideoRenderer") { if video_item(r, dates, now) is .Some(i) { all.push(i) } }
+    if all.len() == 0 { return }
+    let from: u64 = 0
+    for i in 0..all.len() { if all[i].str("id") == f.last { from = i + 1 } }
+    if from >= all.len() { return }
+    for i in from..all.len() { out.push(all[i].clone()) }
+    f.last = all[all.len() - 1].str("id")
+    let n = all_at(list, "contents.*").len()
+    let e = jat(list, "contents.${n - 1}.playlistPanelVideoRenderer.navigationEndpoint.watchEndpoint") ?? std.json.Value.Null
+    let q = Info.new()
+    q.put("playlistId", vstr(f.list))
+    q.put("videoId", vstr(if jstr(e, "videoId") != "" { jstr(e, "videoId") } else { f.last.clone() }))
+    q.put("index", vint(if jnum(e, "index") > 0 { jnum(e, "index") } else { all.len() }))
+    q.put("params", vstr(if jstr(e, "params") != "" { jstr(e, "params") } else { "OAE%3D" }))
+    f.next = .Some(q)
+}
+
+// Finding the right list for a link.
+
+/// The 11-character video ID in any kind of YouTube link, or in a bare ID.
+pub fn youtube_id(url: str) -> Option<str> {
+    let id = rx_first("^([0-9A-Za-z_-]{11})$", url)
+    if id == "" && is_youtube(url) {
+        let path = cut(bare(url), origin(bare(url)).len(), bare(url).len())
+        if host(url) == "youtu.be" { id = rx_first("^/+([0-9A-Za-z_-]{11})(?:/|$)", path) }
+        else {
+            id = rx_first("^/(?:v|embed|e|shorts|live)/([0-9A-Za-z_-]{11})(?:[/&]|$)", path)
+            if id == "" { id = rx_first("^([0-9A-Za-z_-]{11})", param(url.replace("#!", "?").replace("&amp;", "&"), "v")) }
+            if id == "" && param(url, "u").contains("v=") { id = rx_first("[?&]v=([0-9A-Za-z_-]{11})", param(url, "u")) }
+        }
+    }
+    if id == "" || id == "videoseries" || id == "live_stream" { .None } else { .Some(id) }
+}
+pub fn is_youtube(url: str) -> bool {
+    let h = host(url)
+    h == "youtube.com" || h.ends_with(".youtube.com") || h == "youtu.be" || h == "youtube-nocookie.com" || h.ends_with(".youtube-nocookie.com") || h == "youtubekids.com" || h.ends_with(".youtubekids.com") || h == "youtube.googleapis.com"
+}
+priv const LIST_ID: str = "(?:(?:PL|LL|EC|UU|FL|RD|UL|TL|PU|OLAK5uy_)[0-9A-Za-z_-]{10,}|RDMM|WL|LL|LM)"
+
+priv const RESERVED: str = " channel c user playlist watch w v embed e live watch_popup clip shorts movies results search shared hashtag trending explore feed feeds browse oembed get_video_info iframe_api s source storefront oops index account t about upload signin logout redirect attribution_link "
+
+/// Page data and settings, from the page itself or else from the API.
+priv fn Tube.page_data(mut t: Tube, url: str) -> (std.json.Value, std.json.Value) needs { std.sys.Host } fails { Oops } {
+    if t.held.0 == url { let h = t.held.clone(); t.held = ("", .Null, .Null); return (h.1, h.2) }
+    let .Some(web) = client("web") else { fail oops("no web client") }
+    let data: std.json.Value = .Null
+    let cfg: std.json.Value = .Null
+    let gone = "this channel or playlist doesn't exist"
+    if !t.has_arg("skip", "webpage") {
+        for k in 1..4 {
+            let html = t.page(url, web) catch { Oops { msg, stop, .. } => {
+                if stop || msg.contains("(not found)") { fail Oops { msg: if stop { msg } else { gone.clone() }, stop } }
+                t.net.debug(msg)
+                break
+            } }
+            data = object_after(html, "ytInitialData") ?? .Null
+            if cfg.is_null() { cfg = settings(html) }
+            if first_at(data, "contents currentVideoEndpoint onResponseReceivedActions") is .Some(_) { break }
+            data = .Null
+            if k.to_f64() < t.net.page_tries { wait_for(t.net.pause_for("extractor", k, 1.0))? }
+        }
+        if url != "https://www.youtube.com/feed/recommended" && jstr(chosen(data), "tabIdentifier") == "FEwhat_to_watch" { fail oops(gone) }
+    }
+    if data.is_null() {
+        if cfg.is_null() && t.authed && !t.has_arg("skip", "authcheck") { t.net.warn("couldn't load the page, so private lists may be incomplete") }
+        let q = Info.new()
+        q.put("url", vstr(url))
+        let to = t.call("navigation/resolve_url", q, web, cfg, Badge {}, "endpoint")?
+        let need = "contents currentVideoEndpoint onResponseReceivedActions"
+        if jat(to, "endpoint.browseEndpoint") is .Some(e) { data = t.call("browse", Info.from(e), web, cfg, Badge {}, need)? }
+        else if jat(to, "endpoint.watchEndpoint") is .Some(e) { data = t.call("next", Info.from(e), web, cfg, Badge {}, need)? }
+        else { fail oops(gone) }
+    }
+    for a in all_at(data, "alerts.*.*") {
+        let msg = words_at(a, "text")
+        if msg == "" { continue }
+        if jstr(a, "type") == "ERROR" { fail oops("YouTube says: $msg") }
+        if !msg.contains("navailable videos") { t.net.warn("YouTube says: $msg") }
+    }
+    (data, cfg)
+}
+
+priv fn tabs_of(data: std.json.Value) -> Vec<std.json.Value> {
+    let out = all_at(data, "contents.twoColumnBrowseResultsRenderer.tabs.*.tabRenderer")
+    out.append_move(all_at(data, "contents.twoColumnBrowseResultsRenderer.tabs.*.expandableTabRenderer"))
+    out
+}
+priv fn chosen(data: std.json.Value) -> std.json.Value {
+    for x in tabs_of(data) { if on(x, "selected") { return x.clone() } }
+    .Null
+}
+/// `videos`, `shorts`, `streams`... whatever language the tab is in.
+priv fn tab_name(tab: std.json.Value) -> str {
+    let path = bare(jstr(tab, "endpoint.commandMetadata.webCommandMetadata.url"))
+    let id = rx_first("^/(?:(?:channel|c|user|browse)/)?[^/]+/([^/?#]+)", path)
+    if id == "" { id = jstr(tab, "tabIdentifier") }
+    if id == "TAB_ID_SPONSORSHIPS" { return "membership" }
+    if id != "" { return id }
+    let name = std.text.ascii_lower_str(jstr(tab, "title"))
+    if name == "home" { "featured" } else if name == "live" { "streams" } else { name }
+}
+
+/// Everything a list's page says about the list.
+priv fn list_info(id: str, data: std.json.Value, now: i64) -> Info {
+    let i = Info.new()
+    i.put("_type", vstr("playlist"))
+    i.put("id", vstr(id))
+    let m = first_at(data, "metadata.channelMetadataRenderer") ?? std.json.Value.Null
+    let chan = !m.is_null()
+    let head = first_at(data, "header.pageHeaderRenderer.content.pageHeaderViewModel") ?? std.json.Value.Null
+    let side = first_at(data, "sidebar.playlistSidebarRenderer.items.*.playlistSidebarPrimaryInfoRenderer") ?? std.json.Value.Null
+    let old = first_at(data, "header.playlistHeaderRenderer") ?? std.json.Value.Null
+    let cid = ""
+    let name = ""
+    if chan {
+        cid = channel_id(jstr(m, "externalId"))
+        name = jstr(m, "title")
+        if cid != "" { i.put("id", vstr(cid)) }
+    } else { m = first_at(data, "metadata.playlistMetadataRenderer") ?? .Null }
+    let title = jstr(m, "title")
+    if title == "" { title = words_at(data, "header.hashtagHeaderRenderer.hashtag") }
+    i.put("title", vstr(if title == "" { i.str("id") } else { title }))
+    let pics = pictures(side, "thumbnailRenderer.playlistVideoThumbnailRenderer.thumbnail.thumbnails.*")
+    pics.append_move(pictures(side, "thumbnailRenderer.playlistCustomThumbnailRenderer.thumbnail.thumbnails.*"))
+    if pics.len() == 0 { pics = pictures(old, "playlistHeaderBanner.heroPlaylistThumbnailRenderer.thumbnail.thumbnails.*") }
+    let face = pictures(m, "avatar.thumbnails.*")
+    if face.len() > 0 { let p = Info.new(); p.put("url", vstr("${face[0].str("url").split("=")[0]}=s0")); p.put("id", vstr("avatar_uncropped")); p.put("preference", vint(1)); face.push(p) }
+    let wide = pictures(head, "banner.imageBannerViewModel.image.sources.*")
+    if wide.len() == 0 { for k in ["banner", "mobileBanner", "tvBanner"] { wide.append_move(pictures(data, "header.*.$k.thumbnails.*")) } }
+    for k in 0..wide.len() { wide[k].put("preference", vsigned(-10)) }
+    if wide.len() > 0 { let p = Info.new(); p.put("url", vstr("${wide[0].str("url").split("=")[0]}=s0")); p.put("id", vstr("banner_uncropped")); p.put("preference", vsigned(-5)); wide.push(p) }
+    pics.append_move(face)
+    pics.append_move(wide)
+    i.put("thumbnails", vlist(pics.map { p => p.value() }))
+    if !m.is_null() { i.put("description", vstr(jstr(m, "description"))) }
+    let tags = all_at(data, "microformat.microformatDataRenderer.tags.*").map { x => x.as_str() ?? "" }
+    if tags.len() == 0 { tags = shell_words(jstr(m, "keywords")) catch { Oops { .. } => [] } }
+    i.put("tags", vstrs(tags))
+    let fans = count_at(data, "header.*.subscriberCountText")
+    if fans is .None {
+        for p in all_at(head, "metadata.contentMetadataViewModel.metadataRows.*.metadataParts.*.text") {
+            let s = jstr(p, "content")
+            if s.contains("subscriber") { fans = count_text(rx_first("^([0-9][0-9.,]*\\s*[KMB]?)", s)) }
+        }
+    }
+    put_num(mut i, "channel_follower_count", fans)
+    let handle = handle_of(str_at(m, "vanityChannelUrl ownerUrls.*"))
+    if handle == "" { handle = words_at(data, "header.*.channelHandleText") }
+    for b in all_at(data, "header.*.badges") { if badges(b).contains("verified") { i.put("channel_is_verified", vbool(true)) } }
+    for x in every(head, "imageName") { let s = x.as_str() ?? ""; if s == "CHECK_CIRCLE_FILLED" || s == "AUDIO_BADGE" { i.put("channel_is_verified", vbool(true)) } }
+    // The sidebar says: videos, views, last change.
+    let stats = first_at(side, "stats") ?? (first_at(old, "stats briefStats") ?? std.json.Value.Null)
+    if said_time(if words_at(stats, "2") != "" { words_at(stats, "2") } else { words_at(old, "byline.1.playlistBylineRenderer.text") }, now) is .Some(d) { i.put("modified_date", vstr(date_text(d, "%Y%m%d"))) }
+    let views = words_at(stats, "1")
+    if views == "" { views = words_at(old, "viewCountText") }
+    if std.text.ascii_lower_str(views).starts_with("no ") { i.put("view_count", vint(0)) } else { put_num(mut i, "view_count", digits(rx_first("^([0-9,]+)", views).replace(",", ""))) }
+    let total = words_at(stats, "0")
+    if total == "" { total = words_at(old, "byline.0.playlistBylineRenderer.text") }
+    if std.text.ascii_lower_str(total).starts_with("no ") { i.put("playlist_count", vint(0)) } else { put_num(mut i, "playlist_count", digits(rx_first("^([0-9,]+)", total).replace(",", ""))) }
+    if cid == "" {
+        let owner = first_at(old, "ownerText") ?? (first_at(data, "sidebar.playlistSidebarRenderer.items.*.playlistSidebarSecondaryInfoRenderer.videoOwner.videoOwnerRenderer.title") ?? std.json.Value.Null)
+        name = words(owner)
+        let one = rx_first("^by (.+) and [0-9]+ others?$", name)
+        if one != "" { name = one }
+        cid = channel_id(jstr(owner, "runs.0.navigationEndpoint.browseEndpoint.browseId"))
+        if handle == "" { handle = handle_of(jstr(owner, "runs.0.navigationEndpoint.browseEndpoint.canonicalBaseUrl")) }
+    }
+    person(mut i, name, cid, handle)
+    // Who can see it.
+    let icon = ""
+    for d in [old.clone(), side.clone()] {
+        for e in all_at(d, "privacyForm.dropdownFormFieldRenderer.dropdown.dropdownRenderer.entries.*.privacyDropdownItemRenderer") { if icon == "" && on(e, "isSelected") { icon = str_at(e, "icon.iconType") } }
+    }
+    let bs = if first_at(side, "badges") is .Some(b) { badges(b) } else { [] }
+    let privacy = jstr(old, "privacy")
+    let hidden = first_at(data, "microformat.microformatDataRenderer.unlisted")
+    let open = if privacy == "PRIVATE" || bs.contains("private") || icon == "PRIVACY_PRIVATE" { "private" }
+        else if bs.contains("premium") { "premium_only" } else if bs.contains("members") { "subscriber_only" }
+        else if privacy == "UNLISTED" || bs.contains("unlisted") || icon == "PRIVACY_UNLISTED" { "unlisted" }
+        else if privacy == "" && icon == "" && (hidden is .Some(h) && (h.as_bool() ?? false)) { "unlisted" }
+        else if privacy == "PUBLIC" || bs.contains("public") || icon == "PRIVACY_PUBLIC" { "public" }
+        else if first_at(data, "microformat.microformatDataRenderer.noindex") is .Some(n) && !(n.as_bool() ?? true) { "public" } else { "" }
+    i.text("availability", open)
+    i.put("extractor", vstr("youtube:tab"))
+    i.put("extractor_key", vstr("YoutubeTab"))
+    i
+}
+
+priv fn away(url: str) -> Found { Found { info: link_to(url, "", "") } }
+
+/// A channel, playlist, feed or hashtag page.
+priv fn Tube.tab(mut t: Tube, given: str, music: bool) -> Found needs { std.sys.Host } fails { Oops } {
+    let tail = cut(given, origin(given).len(), given.len())
+    let path = bare(tail)
+    let rest = cut(tail, path.len(), tail.len())
+    while path.ends_with("/") { path = cut(path, 0, path.len() - 1) }
+    let p = path.split("/")
+    let kind = if p.len() > 1 { p[1].clone() } else { "" }
+    let prefixed = kind == "channel" || kind == "c" || kind == "user" || kind == "browse"
+    let chan = prefixed || !(" $RESERVED ").contains(" $kind ")
+    let id = if prefixed { if p.len() > 2 { p[2].clone() } else { "" } } else if kind == "feed" || kind == "hashtag" { if p.len() > 2 { p[2].clone() } else { "" } } else if kind == "playlist" || kind == "watch" { param(given, "list") } else { kind.clone() }
+    let pre = "https://www.youtube.com${if prefixed { "/$kind/$id" } else { "/$id" }}"
+    let want = if !chan { "" } else if prefixed { if p.len() > 3 { p[3].clone() } else { "" } } else if p.len() > 2 { p[2].clone() } else { "" }
+    if music && chan {
+        if id.starts_with("VL") { return away("https://music.youtube.com/playlist?list=${cut(id, 2, id.len())}") }
+        if id.starts_with("MP") {
+            let .Some(c) = client("web_music") else { fail oops("no music client") }
+            let q = Info.new()
+            q.put("url", vstr("https://music.youtube.com/browse/$id"))
+            let to = t.call("navigation/resolve_url", q, c, .Null, Badge {}, "endpoint")?
+            let e = first_at(to, "endpoint.browseEndpoint") ?? fail oops("can't find that album")
+            let u = str_at(t.call("browse", Info.from(e), c, .Null, Badge {}, "contents microformat")?, "microformat.microformatDataRenderer.urlCanonical")
+            if u == "" { fail oops("can't find that album's songs") }
+            return away(u)
+        }
+    }
+    let url = if chan { "$pre${if want != "" { "/$want" } else { "/videos" }}$rest" } else { "https://www.youtube.com$tail" }
+    if music { t.net.debug("using ordinary YouTube for this YouTube Music page: $url") }
+    t.net.say("YouTube: opening ${if id != "" { id } else { url }}")
+    let got = t.page_data(url)?
+    let data = move got.0
+    let cfg = move got.1
+    let to = str_at(data, "onResponseReceivedActions.*.navigateAction.endpoint.commandMetadata.webCommandMetadata.url")
+    if to != "" { return away("${resolve("https://www.youtube.com", to)}${if want != "" { "/$want" } else { "" }}") }
+    let now = now_secs()
+    let extra: Vec<str> = []
+    let tabs = tabs_of(data)
+    if chan && tabs.len() > 0 {
+        let here = tab_name(chosen(data))
+        if want == "about" { return Found { info: list_info(id, data, now), feed: .Some(Feed.of([])) } }
+        if want == "" {
+            for n in ["streams", "shorts"] { if tabs.any({ x => tab_name(x) == n }) { extra.push("$pre/$n") } }
+            if here != "videos" {
+                if extra.len() == 0 {
+                    // Channels made by YouTube have no uploads tab, only a playlist of them.
+                    let cid = list_info(id, data, now).str("id")
+                    if !cid.starts_with("UC") { return Found { info: list_info(id, data, now), feed: .Some(Feed.of([])) } }
+                    let list = "https://www.youtube.com/playlist?list=UU${cut(cid, 2, cid.len())}"
+                    let more = t.page_data(list) catch { Oops { msg, stop, .. } => {
+                        if stop { fail Oops { msg, stop } }
+                        return Found { info: list_info(id, data, now), feed: .Some(Feed.of([])) }
+                    } }
+                    t.held = (list.clone(), more.0, more.1)
+                    return away(list)
+                }
+            } else if extra.len() > 0 { extra.insert(0, "$pre/videos") ?? (); t.held = ("$pre/videos", data.clone(), cfg.clone()) }
+            if extra.len() > 0 {
+                t.net.say("Taking all of the channel's videos. For just one kind, add /videos, /streams or /shorts to the link")
+                let info = list_info(id, data, now)
+                info.put("webpage_url", vstr("$pre$rest"))
+                // `_open` lists are looked into even when only listing.
+                return Found { info, feed: .Some(Feed.of(extra.map { u => { let i = link_to(u, "", ""); i.put("_open", vbool(true)); i } })) }
+            }
+        } else if want != here && !(want == "live" && here == "streams") && !(want == "featured" && here == "featured") {
+            if want == "live" { fail oops("the channel isn't live right now") }
+            if here != "" { fail oops("this channel has no $want tab") }
+        }
+    }
+    let who = Badge {}
+    t.learn(mut who, cfg)
+    t.learn(mut who, data)
+    if tabs.len() > 0 {
+        // Ask again so the list includes videos that have been removed or are private.
+        if !chan && first_at(data, "metadata.playlistMetadataRenderer header.playlistHeaderRenderer") is .Some(_) {
+            let q = Info.new()
+            q.put("params", vstr("wgYCCAA="))
+            q.put("browseId", vstr("VL$id"))
+            let .Some(web) = client("web") else { fail oops("no web client") }
+            let whole = t.call("browse", q, web, cfg, who, "contents") catch { Oops { msg, stop, .. } => { if stop { fail Oops { msg, stop } }; t.net.debug(msg); .Null } }
+            if chosen(whole).len() > 0 { data = whole }
+        }
+        let tab = chosen(data)
+        if tab.is_null() { fail oops("can't make sense of that YouTube page") }
+        let info = list_info(id, data, now)
+        for k in ["title", "expandedText"] { let s = jstr(tab, k); if s != "" { info.put("title", vstr("${info.str("title")} - $s")) } }
+        info.put("webpage_url", vstr(url))
+        let f = Feed.of([])
+        let next: Option<Info> = .None
+        let rows: Vec<Info> = []
+        if jat(tab, "content") is .Some(c) { harvest(c, mut rows, mut next, t.args.contains("approximate_date"), now) }
+        f.ready = rows
+        f.next = next
+        f.cfg = cfg
+        f.who = who
+        return Found { info, feed: .Some(f) }
+    }
+    if first_at(data, "contents.twoColumnWatchNextResults.playlist.playlist") is .Some(list) {
+        let name = words_at(list, "title")
+        if name == "" { name = words_at(data, "titleText") }
+        let lid = jstr(list, "playlistId")
+        if lid == "" { lid = id.clone() }
+        let page = jstr(list, "endpoint.commandMetadata.webCommandMetadata.url")
+        if page != "" { page = resolve("https://www.youtube.com", page) }
+        if page != "" && page != url && rx_first("^(MLCT|RLTD[A-Za-z0-9_-]{22})$", lid) == "" { return away(page) }
+        let f = Feed.of([])
+        f.kind = "mix"
+        f.list = lid.clone()
+        f.cfg = cfg
+        f.who = who
+        let rows: Vec<Info> = []
+        mix_page(data, mut f, mut rows, false, now)
+        f.ready = rows
+        let info = Info.new()
+        info.put("_type", vstr("playlist"))
+        info.put("id", vstr(lid))
+        info.text("title", name)
+        info.put("webpage_url", vstr(url))
+        info.put("extractor", vstr("youtube:tab"))
+        info.put("extractor_key", vstr("YoutubeTab"))
+        return Found { info, feed: .Some(f) }
+    }
+    let one = str_at(data, "currentVideoEndpoint.watchEndpoint.videoId")
+    if one == "" { one = youtube_id(url) ?? "" }
+    if one != "" {
+        if want != "live" { t.net.warn("can't find the playlist; taking just the video $one") }
+        return away("https://www.youtube.com/watch?v=$one")
+    }
+    if want == "live" { fail oops("the channel isn't live right now") }
+    fail oops("can't make sense of that YouTube page")
+}
+
+priv fn seeking(q: str, params: str, client_name: str, most: Option<u64>, title: str) -> Found {
+    let ask = Info.new()
+    ask.put("query", vstr(q))
+    ask.text("params", params)
+    let f = Feed.of([])
+    f.kind = "search"
+    f.client = client_name.clone()
+    f.next = .Some(ask)
+    f.left = most
+    let i = Info.new()
+    i.put("_type", vstr("playlist"))
+    i.put("id", vstr(title))
+    i.put("title", vstr(title))
+    i.put("extractor", vstr("youtube:search"))
+    i.put("extractor_key", vstr("YoutubeSearch"))
+    Found { info: i, feed: .Some(f) }
+}
+
+priv const SONG_KINDS: str = "albums=EgWKAQIYAWoKEAoQAxAEEAkQBQ== artists=EgWKAQIgAWoKEAoQAxAEEAkQBQ== community_playlists=EgeKAQQoAEABagoQChADEAQQCRAF featured_playlists=EgeKAQQoADgBagwQAxAJEAQQDhAKEAU== songs=EgWKAQIIAWoKEAoQAxAEEAkQBQ== videos=EgWKAQIQAWoKEAoQAxAEEAkQBQ=="
+
+/// Whether the YouTube part of bdlp takes this.
+pub fn for_youtube(url: str) -> bool {
+    is_youtube(url) || rx_first("^(ytsearch(?:date)?(?:[0-9]+|all)?:|:yt[a-z]+$|ytuser:)", url) != "" || rx_first("^($LIST_ID)$", url) != "" || youtube_id(url) is .Some(_)
+}
+
+/// Opens anything on YouTube.
+pub fn Tube.open(mut t: Tube, given: str) -> Found needs { std.sys.Host } fails { Oops } {
+    let url = given.clone()
+    let word = rx("^ytsearch(date)?([0-9]+|all)?:(.*)$")?
+    if word.captures(url) is .Some(c) {
+        let n = rx_group(c, url, 2)
+        let q = rx_group(c, url, 3).trim()
+        let most: Option<u64> = if n == "all" { .None } else { .Some(if n == "" { 1 } else { digits(n) ?? 1 }) }
+        // The parameter means "videos only", and with `date`, newest first.
+        return seeking(q, if rx_group(c, url, 1) == "date" { "CAISAhABGAEgAQ==" } else { "EgIQAfABAQ==" }, "web", most, q)
+    }
+    if url.starts_with(":yt") {
+        let k = cut(url, 3, url.len())
+        let login = !k.starts_with("rec")
+        if login && !t.authed { fail oops("$url needs your login: add -b helium or -b ardia") }
+        if k.starts_with("fav") { return t.tab("https://www.youtube.com/playlist?list=LL", false)? }
+        if k == "watchlater" { return t.tab("https://www.youtube.com/playlist?list=WL", false)? }
+        if k.starts_with("rec") { return t.tab("https://www.youtube.com/feed/recommended", false)? }
+        if k.starts_with("sub") { return t.tab("https://www.youtube.com/feed/subscriptions", false)? }
+        if k.starts_with("his") { return t.tab("https://www.youtube.com/feed/history", false)? }
+        if k.starts_with("notif") {
+            let .Some(web) = client("web") else { fail oops("no web client") }
+            let f = Feed.of([])
+            f.kind = "bell"
+            f.cfg = t.config(web, "")?
+            t.learn(mut f.who, f.cfg.clone())
+            f.next = .Some(Info.new())
+            let i = Info.new()
+            for p in [("_type", "playlist"), ("id", "notifications"), ("title", "notifications"), ("extractor", "youtube:notif"), ("extractor_key", "YoutubeNotifications")] { i.put(p.0, vstr(p.1)) }
+            return Found { info: i, feed: .Some(f) }
+        }
+        fail oops("no such feed: $url. There are :ytfav, :ytwatchlater, :ytrec, :ytsubs, :ythistory and :ytnotif")
+    }
+    if url.starts_with("ytuser:") { return away("https://www.youtube.com/user/${cut(url, 7, url.len())}") }
+    if !url.contains("/") {
+        if rx_first("^($LIST_ID)$", url) != "" { return t.tab("https://www.youtube.com/playlist?list=$url", false)? }
+        return t.video("https://www.youtube.com/watch?v=$url", url)?
+    }
+    let h = host(url)
+    let path = cut(bare(url), origin(url).len(), bare(url).len())
+    let own = param(url, "list")
+    if !t.authed && (path.starts_with("/feed/subscriptions") || path.starts_with("/feed/history") || path.starts_with("/feed/library") || path.starts_with("/feed/you") || (path == "/playlist" && (own == "WL" || own == "LL" || own == "LM"))) { fail oops("that list needs your login: add -b helium or -b ardia") }
+    if h == "consent.youtube.com" && param(url, "continue") != "" { return away(param(url, "continue")) }
+    if path == "/redirect" && param(url, "q") != "" { return away(param(url, "q")) }
+    let music = h == "music.youtube.com"
+    if path == "/results" || path == "/search" {
+        let q = param(url, "search_query")
+        if q == "" { q = param(url, "q") }
+        let sp = unpercent(param(url, "sp"))
+        if !music { return seeking(q, sp, "web", .None, q) }
+        let part = if url.contains("#") { std.text.ascii_lower_str(unpercent(url.split("#")[1])) } else { "" }
+        if sp == "" && part != "" { for kv in SONG_KINDS.split(" ") { if kv.starts_with("${part.replace(" ", "_")}=") { sp = cut(kv, part.len() + 1, kv.len()) } } }
+        return seeking(q, sp, "web_music", .None, if part != "" { "$q - $part" } else { q })
+    }
+    if path.starts_with("/clip/") {
+        let got = t.page_data("https://www.youtube.com$path")?
+        let id = str_at(got.0, "currentVideoEndpoint.watchEndpoint.videoId")
+        if id == "" { fail oops("can't find the video of that clip") }
+        let cmd = "engagementPanels.*.engagementPanelSectionListRenderer.content.clipSectionRenderer.contents.*.clipAttributionRenderer.onScrubExit.commandExecutorCommand.commands.*.openPopupAction.popup.notificationActionRenderer.actionButton.buttonRenderer.command.commandExecutorCommand.commands.*.loopCommand"
+        let clip = first_at(got.0, cmd) ?? fail oops("can't find where that clip starts and ends")
+        let i = link_to("https://www.youtube.com/watch?v=$id", cut(path, 6, path.len()), "")
+        i.put("_type", vstr("url_transparent"))
+        i.put("media_type", vstr("clip"))
+        i.put("section_start", vnum(jnum(clip, "startTimeMs").to_f64() / 1000.0))
+        i.put("section_end", vnum(jnum(clip, "endTimeMs").to_f64() / 1000.0))
+        return Found { info: i }
+    }
+    let pivot = rx_first("^/source/([A-Za-z0-9_-]{11})/shorts", path)
+    if pivot != "" {
+        let b = std.bytes.Bytes.new()
+        for x in [242u8, 5, 43, 10, 41, 18, 39] { b.push_byte(x) }
+        for lead in [10u8, 18, 26] { b.push_byte(lead); b.push_byte(11); for x in std.bytes.of_str(pivot).view_of() { b.push_byte(x) } }
+        return t.tab("https://www.youtube.com/feed/sfv_audio_pivot?bp=${percent(percent(std.enc.base64_str(b.view_of(), .Standard)))}", false)?
+    }
+    if path.starts_with("/embed/live_stream") { return away("https://www.youtube.com/channel/${param(url, "channel")}/live") }
+    let id = youtube_id(url) ?? ""
+    let list = param(url, "list")
+    if rx_first("^($LIST_ID)$", list) == "" && path != "/playlist" && path != "/watch" { list = "" }
+    if id != "" && list != "" && param(url, "bdlp_one") == "" {
+        if t.opts.has("no_playlist") { t.net.say("Taking just the video $id because of --no-playlist"); list = "" }
+        else {
+            t.net.say("Taking the whole playlist $list; add --no-playlist for just the video $id")
+            return t.tab("https://www.youtube.com/watch?v=$id&list=$list", music)?
+        }
+    }
+    if id != "" { return t.video(url, id)? }
+    if list != "" { return t.tab("https://www.youtube.com/playlist?list=$list", music)? }
+    if path == "/watch" {
+        let v = param(url, "v")
+        if v != "" { fail oops("$v is too short for a YouTube video ID, so the link looks cut off") }
+        fail oops("that link has no video in it. If it had a & in it, put quotes around the link: the shell cuts it there")
+    }
+    if path == "" || path == "/" { return t.tab("https://www.youtube.com/feed/recommended", false)? }
+    t.tab(url, music)?
+}

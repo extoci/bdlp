@@ -1,0 +1,701 @@
+/// What happens to a file after it's downloaded: converting, embedding, cutting, tagging.
+namespace bdlp
+
+/// A video on its way to being finished.
+pub struct Item {
+    i: Info,
+    /// The media file as it is now, and the folder it belongs in.
+    file: str = "", home: str = "",
+    /// Files that go along: where they are and where they belong (empty: next to the video).
+    moves: Vec<(str, str)> = [],
+    subs: Vec<(str, Info)> = [], thumbs: Vec<Info> = [],
+    /// It was downloaded just now, not found on disk.
+    fresh: bool = false,
+}
+
+priv const LANGS: str = "aa=aar ab=abk ae=ave af=afr ak=aka am=amh an=arg ar=ara as=asm av=ava ay=aym az=aze ba=bak be=bel bg=bul bh=bih bi=bis bm=bam bn=ben bo=bod br=bre bs=bos ca=cat ce=che ch=cha co=cos cr=cre cs=ces cu=chu cv=chv cy=cym da=dan de=deu dv=div dz=dzo ee=ewe el=ell en=eng eo=epo es=spa et=est eu=eus fa=fas ff=ful fi=fin fj=fij fo=fao fr=fra fy=fry ga=gle gd=gla gl=glg gn=grn gu=guj gv=glv ha=hau he=heb iw=heb hi=hin ho=hmo hr=hrv ht=hat hu=hun hy=hye hz=her ia=ina id=ind in=ind ie=ile ig=ibo ii=iii ik=ipk io=ido is=isl it=ita iu=iku ja=jpn jv=jav ka=kat kg=kon ki=kik kj=kua kk=kaz kl=kal km=khm kn=kan ko=kor kr=kau ks=kas ku=kur kv=kom kw=cor ky=kir la=lat lb=ltz lg=lug li=lim ln=lin lo=lao lt=lit lu=lub lv=lav mg=mlg mh=mah mi=mri mk=mkd ml=mal mn=mon mr=mar ms=msa mt=mlt my=mya na=nau nb=nob nd=nde ne=nep ng=ndo nl=nld nn=nno no=nor nr=nbl nv=nav ny=nya oc=oci oj=oji om=orm or=ori os=oss pa=pan pe=per pi=pli pl=pol ps=pus pt=por qu=que rm=roh rn=run ro=ron ru=rus rw=kin sa=san sc=srd sd=snd se=sme sg=sag si=sin sk=slk sl=slv sm=smo sn=sna so=som sq=sqi sr=srp ss=ssw st=sot su=sun sv=swe sw=swa ta=tam te=tel tg=tgk th=tha ti=tir tk=tuk tl=tgl tn=tsn to=ton tr=tur ts=tso tt=tat tw=twi ty=tah ug=uig uk=ukr ur=urd uz=uzb ve=ven vi=vie vo=vol wa=wln wo=wol xh=xho yi=yid ji=yid yo=yor za=zha zh=zho zu=zul"
+/// `en-US` as `eng`, the kind of code media files use. Unknown ones stay.
+pub fn long_lang(code: str) -> str {
+    let c = std.text.ascii_lower_str(code)
+    if c.len() < 2 || (c.len() == 3 && !c.contains("-")) || !c.is_char_boundary(2) { return if c.len() == 3 { c } else { code.clone() } }
+    if between(" $LANGS ", " ${cut(c, 0, 2)}=", " ") is .Some(l) { cut(l, 0, 3) } else { code.clone() }
+}
+
+/// Deletes a file that has served its purpose, or keeps it with -k.
+pub fn Crew.done_with(c: Crew, mut it: Item, path: str) needs { std.sys.Host } {
+    if path == "" || path == it.file { return }
+    if c.o.has("keep") { if !it.moves.any({ m => m.0 == path }) { it.moves.push((path.clone(), "")) }; return }
+    std.sys.Fs.remove(path) catch { e => c.net.warn("can't delete $path: $e") }
+    it.moves = it.moves.filter({ m => m.0 != path }).map { m => m.clone() }
+}
+priv fn Crew.ff(c: Crew, what: str) -> Tools fails { Oops } { c.tools.clone() ?? fail no_ffmpeg(what) }
+
+// Reading fields out of others.
+
+/// Applies `--parse-metadata` and `--replace-in-metadata` for one stage.
+pub fn Crew.meta(c: Crew, when: str, mut i: Info) needs { std.sys.Host } fails { Oops } {
+    for raw in c.o.all("meta") {
+        let three = raw.split("\x1f")
+        let p = typed(three[0], STAGES, "pre_process")
+        if !p.0.contains(when) { continue }
+        if three.len() == 3 {
+            for key in p.1.split(",") {
+                let k = key.trim()
+                let .Some(v) = i.get(k) else { c.net.say("The video has no $k"); continue }
+                if v.as_str() is .None { c.net.warn("can't replace in $k because it isn't text"); continue }
+                let r = replace_all(three[1], v.as_str() ?? "", three[2])?
+                if r.1 > 0 { i.put(k, vstr(r.0)); c.net.say("Changed $k to: ${shown(r.0)}") } else { c.net.say("\"${three[1]}\" isn't in $k") }
+            }
+            continue
+        }
+        let at: Option<u64> = .None
+        let b: [u8] = p.1
+        for k in 1..b.len() { if b[k] == ':' && b[k - 1] != '\\' && k + 1 < b.len() { at = .Some(k); break } }
+        let cutoff = at ?? fail oops("--parse-metadata: \"${p.1}\" should look like FROM:TO")
+        c.take_apart(cut(p.1, 0, cutoff).replace("\\:", ":"), cut(p.1, cutoff + 1, p.1.len()), mut i)?
+    }
+    if when == "pre_process" { for t in c.o.all("meta_title") { c.take_apart("title", t, mut i)? } }
+}
+priv fn Crew.take_apart(c: Crew, from: str, to: str, mut i: Info) needs { std.sys.Host } fails { Oops } {
+    let template = if rx_first("^([a-zA-Z_]+)$", from) != "" { "%($from)s" } else { from.clone() }
+    let m = rx(field_pattern(to)?)?
+    let text = fill(template, i, Naming {})?
+    let .Some(got) = m.captures(text) else { c.net.say("\"$from\" doesn't look like \"$to\""); return }
+    let names = m.capture_names()
+    for k in 0..names.len() {
+        if names[k] == "" { continue }
+        let .Some(g) = m.capture_index(names[k]) else { continue }
+        let .Some(_) = got.get(g) else { continue }
+        let v = rx_group(got, text, g)
+        i.put(names[k], vstr(v))
+        c.net.say("Read ${names[k]} from \"$from\": ${shown(v)}")
+    }
+}
+/// `%(artist)s - %(title)s` as a pattern with named groups. Real patterns stay as they are.
+pub fn field_pattern(t: str) -> str fails { Oops } {
+    if rx_first("^([A-Za-z0-9_]+)$", t) != "" { return "(?s)(?P<$t>.+)" }
+    let m = rx("%\\(([A-Za-z0-9_]+)\\)s")?
+    let out: str = ""
+    let from: u64 = 0
+    for g in m.captures_all(t) {
+        let .Some(at) = g.get(0) else { continue }
+        out.push("${rx_quote(cut(t, from, at.lo))}(?P<${rx_group(g, t, 1)}>.+)")
+        from = at.hi
+    }
+    if from == 0 { return t.clone() }
+    out.push(rx_quote(cut(t, from, t.len())))
+    out
+}
+pub fn rx_quote(s: str) -> str {
+    let out: str = ""
+    for c in chars(s) { if c < 128 && "\\.+*?()|[]{}^$$#&-~/".contains(std.text.from_scalar(c)) && c != '/' { out.push("\\") }; std.text.push_scalar(mut out, c) }
+    out
+}
+/// Replaces every match; `\1` and `\g<name>` in `with` are groups. Also says how many there were.
+pub fn replace_all(pattern: str, text: str, with: str) -> (str, u64) fails { Oops } {
+    let m = rx(pattern)?
+    let out: str = ""
+    let from: u64 = 0
+    let n: u64 = 0
+    let b: [u8] = with
+    for g in m.captures_all(text) {
+        let .Some(at) = g.get(0) else { continue }
+        out.push(cut(text, from, at.lo))
+        let k: u64 = 0
+        let start: u64 = 0
+        while k < b.len() {
+            if b[k] != '\\' || k + 1 >= b.len() { k = k + 1; continue }
+            out.push(cut(with, start, k))
+            let c = b[k + 1]
+            k = k + 2
+            if std.text.is_ascii_digit(c) {
+                let e = k
+                if e < b.len() && std.text.is_ascii_digit(b[e]) { e = e + 1 }
+                out.push(rx_group(g, text, digits(cut(with, k - 1, e)) ?? 0))
+                k = e
+            } else if c == 'g' && k < b.len() && b[k] == '<' {
+                let e = with.find_sub_in(k, b.len(), ">") ?? fail oops("\"$with\" has a \\g< without a >")
+                let name = cut(with, k + 1, e)
+                out.push(rx_group(g, text, digits(name) ?? m.capture_index(name) ?? fail oops("the pattern has no group \"$name\"")))
+                k = e + 1
+            } else if c == 'n' { out.push("\n") } else if c == 't' { out.push("\t") } else { out.push(cut(with, k - 1, k)) }
+            start = k
+        }
+        out.push(cut(with, start, b.len()))
+        from = at.hi
+        n = n + 1
+    }
+    out.push(cut(text, from, text.len()))
+    (out, n)
+}
+
+/// Runs the `--exec` commands of one stage.
+pub fn Crew.run_exec(c: Crew, when: str, i: Info) needs { std.sys.Host } fails { Oops } {
+    let all: Vec<str> = []
+    for raw in c.o.all("exec") { let p = typed(raw, STAGES, "after_move"); if p.0.contains(when) { all.push(p.1) } }
+    if when == "before_dl" { all.append_move(c.o.all("exec_before")) }
+    for t in all {
+        let cmd = t.clone()
+        if t.contains("%(") { cmd = fill(t, i, Naming { exec: true })? }
+        else {
+            let path = if i.str("filepath") != "" { i.str("filepath") } else { i.str("filename") }
+            if path != "" { if !cmd.contains("{}") { cmd.push(" {}") }; cmd = cmd.replace("{}", shell_quote(path)) }
+        }
+        c.net.say("Running: $cmd")
+        let sh = if on_windows() { std.sys.Command.win_shell(std.sys.Env.var("COMSPEC") ?? "cmd.exe", cmd) } else { std.sys.command("sh") }
+        if !on_windows() { std.sys.arg(mut sh, "-c"); std.sys.arg(mut sh, cmd) }
+        sh.stdout = std.sys.Stream.Inherit
+        sh.stderr = std.sys.Stream.Inherit
+        let r = std.sys.Process.run_status(sh) catch { e => fail oops("couldn't run it: $e") }
+        if !went_well(r) { fail oops("the command failed (${r.status}): $cmd") }
+    }
+}
+
+// Converting.
+
+/// Turns downloaded subtitles into another format.
+pub fn Crew.convert_subs(c: Crew, mut it: Item, to: str) needs { std.sys.Host } fails { Oops } {
+    if it.subs.len() == 0 { c.net.debug("no subtitles to convert"); return }
+    let t = c.ff("converting subtitles")?
+    let subs = it.subs.clone()
+    for k in 0..subs.len() {
+        let path = subs[k].1.str("filepath")
+        let ext = subs[k].1.str("ext")
+        if !have(path) || ext == to { continue }
+        if ext == "json" || ext.starts_with("json") || ext.starts_with("srv") { c.net.say("${subs[k].0}: $ext subtitles can't be converted; --sub-format vtt gets ones that can"); continue }
+        let from = path.clone()
+        if ext == "ttml" || ext == "dfxp" || ext == "tt" {
+            c.net.warn("converting $ext subtitles loses their styling")
+            let text = std.sys.Fs.read(path) catch { e => fail disk(e) }
+            from = with_ext(path, if to == "srt" { "srt" } else { "tmp.srt" }, "")
+            let srt = ttml_to_srt(std.text.from_utf8_lossy(text.view_of()))?
+            std.sys.Fs.write(from, std.bytes.of_str(srt)) catch { e => fail disk(e) }
+        }
+        let new = with_ext(path, to, "")
+        if from != new { t.one("subtitlesconvertor", from, new, ["-f", if to == "vtt" { "webvtt" } else { to.clone() }])? }
+        if from != path && from != new { std.sys.Fs.remove(from) catch { e => fail disk(e) } }
+        it.subs[k].1.put("filepath", vstr(new))
+        it.subs[k].1.put("ext", vstr(to))
+        for m in it.moves.clone() { if m.0 == path { it.moves.push((new.clone(), if m.1 == "" { "" } else { with_ext(m.1, to, "") })); break } }
+        c.done_with(mut it, path)
+    }
+}
+/// The text and times of a TTML file as SRT.
+pub fn ttml_to_srt(xml: str) -> str fails { Oops } {
+    let p = rx("(?s)<(?:[a-z]+:)?p\\b([^>]*)>(.*?)</(?:[a-z]+:)?p>")?
+    let br = rx("<(?:[a-z]+:)?br\\s*/?>")?
+    let tag = rx("<[^>]*>")?
+    let out = ""
+    let n: u64 = 0
+    for m in p.captures_all(xml) {
+        let a = rx_group(m, xml, 1)
+        let .Some(from) = ttml_time(between(a, "begin=\"", "\"") ?? "") else { continue }
+        let to = ttml_time(between(a, "end=\"", "\"") ?? "")
+        if to is .None { to = ttml_time(between(a, "dur=\"", "\"") ?? "").map({ move d => d + from }) }
+        let text = rx_group(m, xml, 2)
+        text = drop_matches(br, text, "\n")
+        text = unescape(drop_matches(tag, text, "")).trim()
+        if text == "" { continue }
+        n = n + 1
+        out.push("$n\n${srt_time(from)} --> ${srt_time(to ?? from + 2.0)}\n$text\n\n")
+    }
+    out
+}
+pub fn drop_matches(m: regex.Matcher, s: str, with: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for g in m.captures_all(s) { if g.get(0) is .Some(at) { out.push(cut(s, from, at.lo)); out.push(with); from = at.hi } }
+    out.push(cut(s, from, s.len()))
+    out
+}
+priv fn ttml_time(s: str) -> Option<f64> {
+    if s == "" { return .None }
+    let ticks = rx_first("^([0-9]+)t$", s)
+    if ticks != "" { return .Some((number(ticks) ?? 0.0) / 10_000_000.0) }
+    let secs = rx_first("^([0-9]+(?:\\.[0-9]+)?)s?$", s)
+    if secs != "" { return number(secs) }
+    duration_text(s)
+}
+
+/// Gives a picture its true extension, since servers mix them up.
+priv fn Crew.true_picture(c: Crew, mut it: Item, k: u64) needs { std.sys.Host } fails { Oops } {
+    let path = it.thumbs[k].str("filepath")
+    let b = std.sys.Fs.read(path) catch { e => fail disk(e) }
+    if image_kind(b.view_of()) != "webp" || split_ext(path).1 == "webp" { return }
+    let new = with_ext(path, "webp", "")
+    put_over(path, new)?
+    it.thumbs[k].put("filepath", vstr(new))
+    for m in 0..it.moves.len() { if it.moves[m].0 == path { it.moves[m] = (new.clone(), if it.moves[m].1 == "" { "" } else { with_ext(it.moves[m].1, "webp", "") }) } }
+}
+priv fn picture_to(t: Tools, path: str, to: str) -> str needs { std.sys.Host } fails { Oops } {
+    let new = with_ext(path, to, "")
+    let o: Vec<str> = ["-update", "1"]
+    if to == "jpg" { o.push("-bsf:v"); o.push("mjpeg2jpeg") }
+    t.run("thumbnailsconvertor", [Leg { path: path.clone(), opts: if split_ext(path).1 == "gif" { [] } else { ["-f", "image2", "-pattern_type", "none"] } }], [Leg { path: new.clone(), opts: o }])?
+    new
+}
+pub fn Crew.convert_thumbs(c: Crew, mut it: Item, spec: str) needs { std.sys.Host } fails { Oops } {
+    let t = c.ff("converting thumbnails")?
+    for k in 0..it.thumbs.len() {
+        if !have(it.thumbs[k].str("filepath")) { continue }
+        c.true_picture(mut it, k)?
+        let path = it.thumbs[k].str("filepath")
+        let ext = std.text.ascii_lower_str(split_ext(path).1).replace("jpeg", "jpg")
+        let to = target_of(ext, spec)
+        if to.0 == "" { c.net.debug("thumbnail: ${to.1}"); continue }
+        let new = picture_to(t, path, to.0)?
+        it.thumbs[k].put("filepath", vstr(new))
+        for m in it.moves.clone() { if m.0 == path { it.moves.push((new.clone(), if m.1 == "" { "" } else { with_ext(m.1, to.0, "") })); break } }
+        c.done_with(mut it, path)
+    }
+}
+
+priv const AUDIO_KINDS: str = "mp3=mp3,libmp3lame, aac=m4a,aac, m4a=m4a,aac,-bsf:a aac_adtstoasc opus=opus,libopus, vorbis=ogg,libvorbis, flac=flac,flac, alac=m4a,,-acodec alac wav=wav,,-f wav"
+priv fn audio_kind(name: str) -> Option<(str, str, Vec<str>)> {
+    let m = rx("(?:^| )${rx_quote(name)}=([^,]*),([^,]*),((?:-[^ ]+ [^ =]+(?: |$$))?)") catch { Oops { .. } => return .None }
+    let c = m.captures(AUDIO_KINDS) ?? return .None
+    let extra = rx_group(c, AUDIO_KINDS, 3).trim()
+    .Some((rx_group(c, AUDIO_KINDS, 1), rx_group(c, AUDIO_KINDS, 2), if extra == "" { [] } else { extra.split(" ") }))
+}
+/// The encoder options for `--audio-quality`: 0 to 10, or a bitrate.
+pub fn quality_opts(encoder: str, quality: str) -> Vec<str> fails { Oops } {
+    let q = if quality == "" { 5.0 } else {
+        let s = std.text.ascii_lower_str(quality)
+        number(if s.ends_with("k") { cut(s, 0, s.len() - 1) } else { s }) ?? fail oops("--audio-quality takes 0 to 10 or a bitrate such as 128K, not \"$quality\"")
+    }
+    if q > 10.0 { return ["-b:a", "${show_value(vnum(q))}k"] }
+    // The worst and best values each encoder takes.
+    let ends: (f64, f64) = match encoder { "libmp3lame" => (10.0, 0.0), "libvorbis" => (0.0, 10.0), "aac" => (0.1, 4.0), "libfdk_aac" => (1.0, 5.0), _ => return [] }
+    let x = ends.1 + (ends.0 - ends.1) * (q / 10.0)
+    if encoder == "libfdk_aac" { ["-vbr", "${x.to_u64()}"] } else { ["-q:a", fixed(x, 3)] }
+}
+
+/// Keeps only the sound, without re-encoding when the format allows it.
+pub fn Crew.extract_audio(c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops } {
+    let ext = it.i.str("ext")
+    let to = target_of(ext, if c.o.get("audio_format") == "" { "best" } else { c.o.get("audio_format") })
+    if to.0 == "" { c.net.say("Not converting the audio: ${to.1}"); return }
+    if to.0 == "best" && " aiff alac flac m4a mka mp3 ogg opus wav aac vorbis wma ".contains(" $ext ") { return }
+    let t = c.ff("extracting audio")?
+    let codec = t.audio_codec(it.file)?
+    if codec == "" { fail oops("there is no sound in ${base_name(it.file)}") }
+    let kind = audio_kind("mp3")
+    let encoder = ""
+    if codec == "aac" && (to.0 == "m4a" || to.0 == "best") { kind = audio_kind("m4a"); encoder = "copy" }
+    else if to.0 == "best" || to.0 == codec {
+        let same = audio_kind(codec)
+        if same is .Some(_) { kind = same; encoder = "copy" } else if kind is .Some(k) { encoder = k.1.clone() }
+    } else {
+        kind = audio_kind(to.0)
+        if kind is .Some(k) { encoder = if k.1 == "aac" && t.fdk { "libfdk_aac" } else { k.1.clone() } }
+    }
+    let .Some(k) = kind else { fail oops("can't make ${to.0} files") }
+    let o: Vec<str> = ["-vn"]
+    if encoder != "" { o.push("-acodec"); o.push(encoder.clone()) }
+    o.append_cloned(k.2)
+    if encoder != "copy" { o.append_move(quality_opts(encoder, c.o.get("audio_quality"))?) }
+    let old = it.file.clone()
+    let new = with_ext(old, k.0, ext)
+    if new == old {
+        if encoder == "copy" { c.net.say("Not converting the audio: it's already $codec"); return }
+        let orig = middle_ext(old, "orig")
+        if c.o.has("no_post_overwrite") && have(orig) { return }
+        let temp = middle_ext(old, "temp")
+        t.one("extractaudio", old, temp, o)?
+        put_over(old, orig)?
+        put_over(temp, new)?
+        c.done_with(mut it, orig)
+        return
+    }
+    if c.o.has("no_post_overwrite") && have(new) { it.file = new; it.i.put("ext", vstr(k.0)); return }
+    c.net.say(if encoder == "copy" { "Taking out the audio ($codec)" } else { "Converting the audio to ${to.0.replace("best", "mp3")}" })
+    let temp = middle_ext(new, "temp")
+    t.one("extractaudio", old, temp, o)?
+    put_over(temp, new)?
+    it.file = new
+    it.i.put("ext", vstr(k.0))
+    c.done_with(mut it, old)
+}
+
+/// `--remux-video` and `--recode-video`.
+pub fn Crew.convert_video(c: Crew, mut it: Item, spec: str, recode: bool) needs { std.sys.Host } fails { Oops } {
+    let ext = std.text.ascii_lower_str(it.i.str("ext"))
+    let to = target_of(ext, spec)
+    if to.0 == "" { c.net.say("Not converting the video: ${to.1}"); return }
+    let t = c.ff("converting video")?
+    let old = it.file.clone()
+    let new = with_ext(old, to.0, it.i.str("ext"))
+    c.net.say("${if recode { "Re-encoding" } else { "Remuxing" }} to ${to.0}")
+    let o = copy_opts(!recode, "")
+    if recode && to.0 == "avi" { o.append_move(["-c:v", "libxvid", "-vtag", "XVID"]) }
+    t.one(if recode { "videoconvertor" } else { "videoremuxer" }, old, new, o)?
+    it.file = new
+    it.i.put("ext", vstr(to.0))
+    it.i.put("format", vstr(to.0))
+    c.done_with(mut it, old)
+}
+
+// Embedding.
+
+pub fn Crew.embed_subs(c: Crew, mut it: Item, keep: bool) needs { std.sys.Host } fails { Oops } {
+    let ext = it.i.str("ext")
+    if !" mp4 mov m4a webm mkv mka ".contains(" $ext ") { c.net.say("$ext files can't hold subtitles; mp4, mov, m4a, webm, mkv and mka can"); return }
+    if it.subs.len() == 0 { c.net.say("There are no subtitles to embed"); return }
+    let t = c.ff("embedding subtitles")?
+    let ins: Vec<Leg> = [Leg { path: it.file.clone() }]
+    let o = copy_opts(true, ext)
+    // Forget the ones already in there, in case this runs twice.
+    o.append_move(["-map", "-0:s"])
+    let used: Vec<str> = []
+    let langs = ""
+    for s in it.subs {
+        let path = s.1.str("filepath")
+        let kind = s.1.str("ext")
+        if !have(path) { c.net.warn("the ${s.0} subtitles are missing, so they aren't embedded"); continue }
+        if kind.starts_with("json") || kind.starts_with("srv") { c.net.warn("$kind subtitles can't be embedded (${s.0}); try --sub-format vtt"); continue }
+        if ext == "webm" && kind != "vtt" { c.net.warn("webm only takes vtt subtitles, not $kind"); continue }
+        if ext == "mp4" && kind == "ass" { c.net.warn("mp4 loses the styling of ass subtitles") }
+        let n = used.len()
+        o.append_move(["-map", "${n + 1}:0", "-metadata:s:s:$n", "language=${long_lang(s.0)}"])
+        let name = s.1.str("name")
+        if name != "" { o.append_move(["-metadata:s:s:$n", "handler_name=$name", "-metadata:s:s:$n", "title=$name"]) }
+        ins.push(Leg { path: path.clone() })
+        used.push(path)
+        langs = "$langs ${s.0}"
+    }
+    if used.len() == 0 { return }
+    c.net.say("Embedding subtitles:$langs")
+    let temp = middle_ext(it.file, "temp")
+    t.run("embedsubtitle", ins, [Leg { path: temp.clone(), opts: o }])?
+    put_over(temp, it.file)?
+    if !keep { for p in used { c.done_with(mut it, p) } }
+}
+
+pub fn chapters_of(i: Info) -> Vec<Info> {
+    let out: Vec<Info> = []
+    if i.get("chapters") is .Some(.List { items }) { for k in 0..items.len() { out.push(Info.from(items[k])) } }
+    out
+}
+
+/// Writes title, artist, date and so on, and the chapters, into the file.
+pub fn Crew.embed_meta(c: Crew, mut it: Item, fields: bool, chapters: bool, info_json: str) needs { std.sys.Host } fails { Oops } {
+    let t = c.ff("embedding metadata")?
+    let o: Vec<str> = []
+    let ext = it.i.str("ext")
+    let ins: Vec<Leg> = [Leg { path: it.file.clone() }]
+    let list = if chapters { chapters_of(it.i) } else { [] }
+    let extra = with_ext(it.file, "meta", "")
+    if list.len() > 0 {
+        let text = ";FFMETADATA1\n"
+        for x in list {
+            let end = x.num("end_time") ?? t.length(it.file)?
+            text.push("[CHAPTER]\nTIMEBASE=1/1000\nSTART=${((x.num("start_time") ?? 0.0) * 1000.0).to_u64()}\nEND=${(end * 1000.0).to_u64()}\n")
+            if x.str("title") != "" { text.push("title=${meta_escape(x.str("title"))}\n") }
+        }
+        std.sys.Fs.write(extra, std.bytes.of_str(text)) catch { e => fail disk(e) }
+        ins.push(Leg { path: extra.clone() })
+        o.append_move(["-map_metadata", "1"])
+    }
+    if fields { o.append_move(tag_opts(it.i)) }
+    if info_json != "" && (ext == "mkv" || ext == "mka") {
+        let s = t.stream_with(it.file, "tags.mimetype", "application/json")?
+        let n = s.1
+        if s.0 is .Some(old) { o.append_move(["-map", "-0:$old"]); n = n - 1 }
+        o.append_move(["-attach", file_arg(info_json), "-metadata:s:$n", "mimetype=application/json", "-metadata:s:$n", "filename=info.json"])
+    }
+    if o.len() == 0 { return }
+    c.net.say("Adding metadata")
+    let all = copy_opts(ext != "m4a", "")
+    if ext == "m4a" { all.append_move(["-vn", "-acodec", "copy"]) }
+    all.append_move(o)
+    let temp = middle_ext(it.file, "temp")
+    let r: Result<u8, Oops> = try { t.run("metadata", ins, [Leg { path: temp.clone(), opts: all }])?; 0u8 }
+    if list.len() > 0 { std.sys.Fs.remove(extra) catch { std.sys.IoError { .. } => () } }
+    if r is .Err(e) { fail e }
+    put_over(temp, it.file)?
+}
+pub fn meta_escape(s: str) -> str {
+    let out: str = ""
+    for c in chars(s) { if c == '\\' || c == '=' || c == ';' || c == '#' || c == 10 { out.push("\\") }; std.text.push_scalar(mut out, c) }
+    out
+}
+priv const TAGS: str = "title=track,title|date=upload_date|description,synopsis=description|purl,comment=webpage_url|track=track_number|artist=artist,artists,creator,creators,uploader,uploader_id|composer=composer,composers|genre=genre,genres,categories,tags|album=album,series|album_artist=album_artist,album_artists|disc=disc_number|show=series|season_number=season_number|episode_id=episode,episode_id|episode_sort=episode_number"
+/// The ffmpeg options that write a video's fields as tags. `meta_x` fields win; `meta1_x` go to
+/// stream 1.
+pub fn tag_opts(i: Info) -> Vec<str> {
+    let tags = Info.new()
+    for line in TAGS.split("|") {
+        let kv = line.split("=")
+        for key in kv[1].split(",") {
+            let .Some(v) = i.get(key) else { continue }
+            let text = if v is .List { .. } { let xs: Vec<str> = all_at(v, "*").map { x => show_value(x) }; std.text.join(xs, ", ") } else { show_value(v) }
+            if text != "" { for name in kv[0].split(",") { tags.put(name, vstr(text.replace("\0", ""))) } }
+            break
+        }
+    }
+    let per: Map<u64, Info> = Map.new()
+    let whole = i.value()
+    if whole is .Object { keys, values } {
+        for k in 0..keys.len() {
+            if values[k].is_null() || !keys[k].starts_with("meta") { continue }
+            let n = rx_first("^meta([0-9]*)_.+$", keys[k])
+            let name = rx_first("^meta[0-9]*_(.+)$", keys[k])
+            if name == "" { continue }
+            let v = vstr(show_value(values[k]).replace("\0", ""))
+            if digits(n) is .Some(s) { let m = per.lookup(s) ?? Info.new(); m.put(name, v); per.insert(s, m) } else { tags.put(name, v) }
+        }
+    }
+    let o: Vec<str> = ["-write_id3v1", "1"]
+    let flat = tags.value()
+    if flat is .Object { keys, values } { for k in 0..keys.len() { o.push("-metadata"); o.push("${keys[k]}=${values[k].as_str() ?? ""}") } }
+    let at: u64 = 0
+    for f in parts_of(i) {
+        let n: u64 = if f.str("vcodec") != "none" && f.str("acodec") != "none" { 2 } else { 1 }
+        for s in at..at + n {
+            let m = per.lookup(s) ?? Info.new()
+            if f.str("language") != "" && !m.has("language") { m.put("language", vstr(long_lang(f.str("language")))) }
+            if m.value() is .Object { keys, values } { for k in 0..keys.len() { o.push("-metadata:s:$s"); o.push("${keys[k]}=${values[k].as_str() ?? ""}") } }
+        }
+        at = at + n
+    }
+    o
+}
+
+/// Puts the thumbnail into the file as cover art.
+pub fn Crew.embed_thumb(c: Crew, mut it: Item, keep: bool) needs { std.sys.Host } fails { Oops } {
+    let which: Option<u64> = .None
+    for k in 0..it.thumbs.len() { if have(it.thumbs[k].str("filepath")) { which = .Some(k) } }
+    let .Some(k) = which else { c.net.say("There is no thumbnail to embed"); return }
+    let ext = it.i.str("ext")
+    if !" mp3 mkv mka ogg opus flac m4a mp4 m4v mov ".contains(" $ext ") { fail oops("$ext files can't hold a thumbnail; mp3, mkv, mka, ogg, opus, flac, m4a, mp4, m4v and mov can") }
+    let t = c.ff("embedding the thumbnail")?
+    c.true_picture(mut it, k)?
+    let original = it.thumbs[k].str("filepath")
+    let pic = original.clone()
+    let kind = std.text.ascii_lower_str(split_ext(pic).1)
+    if ext != "mkv" && ext != "mka" && kind != "jpg" && kind != "jpeg" && kind != "png" { pic = picture_to(t, pic, "png")?; kind = "png" }
+    c.net.say("Embedding the thumbnail")
+    let temp = middle_ext(it.file, "temp")
+    let who = "embedthumbnail"
+    let mime = "image/${kind.replace("jpg", "jpeg")}"
+    match ext {
+        "mp3" => t.run(who, [Leg { path: it.file.clone() }, Leg { path: pic.clone() }], [Leg { path: temp.clone(), opts: ["-c", "copy", "-map", "0:0", "-map", "1:0", "-write_id3v1", "1", "-id3v2_version", "3", "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"] }])?
+        "mkv" | "mka" => {
+            let s = t.stream_with(it.file, "tags.mimetype", mime)?
+            let n = s.1
+            let o = copy_opts(true, "")
+            if s.0 is .Some(old) { o.append_move(["-map", "-0:$old"]); n = n - 1 }
+            o.append_move(["-attach", file_arg(pic), "-metadata:s:$n", "mimetype=$mime", "-metadata:s:$n", "filename=cover.$kind"])
+            t.one(who, it.file, temp, o)?
+        }
+        "ogg" | "opus" => {
+            // These keep the picture in a text tag, too long for a command line.
+            let data = std.sys.Fs.read(pic) catch { e => fail disk(e) }
+            let b = std.bytes.Bytes.new()
+            b.push_u32_be(3)
+            b.push_u32_be(mime.len().to_u32())
+            b.push_str(mime)
+            b.push_u32_be(0)
+            b.push_u32_be(it.thumbs[k].int("width").to_u32())
+            b.push_u32_be(it.thumbs[k].int("height").to_u32())
+            b.push_u32_be(24)
+            b.push_u32_be(0)
+            b.push_u32_be(data.len().to_u32())
+            b.push_bytes(data.view_of())
+            let text = ";FFMETADATA1\n"
+            let old = first_at(t.probe(it.file)?, "streams.0.tags") ?? .Null
+            if old is .Object { keys, values } { for x in 0..keys.len() { if std.text.ascii_lower_str(keys[x]) != "metadata_block_picture" { text.push("${meta_escape(keys[x])}=${meta_escape(values[x].as_str() ?? "")}\n") } } }
+            text.push("METADATA_BLOCK_PICTURE=${meta_escape(std.enc.base64_str(b.view_of(), .Standard))}\n")
+            let tags = with_ext(it.file, "cover.meta", "")
+            std.sys.Fs.write(tags, std.bytes.of_str(text)) catch { e => fail disk(e) }
+            let r: Result<u8, Oops> = try { t.run(who, [Leg { path: it.file.clone() }, Leg { path: tags.clone() }], [Leg { path: temp.clone(), opts: ["-map", "0:a", "-c", "copy", "-map_metadata", "1", "-map_metadata:s:a:0", "1:g"] }])?; 0u8 }
+            std.sys.Fs.remove(tags) catch { std.sys.IoError { .. } => () }
+            if r is .Err(e) { fail e }
+        }
+        _ => {
+            let s = t.stream_with(it.file, "disposition.attached_pic", "1")?
+            let n = s.1
+            let o = copy_opts(true, "")
+            o.append_move(["-map", "1"])
+            if s.0 is .Some(old) { o.append_move(["-map", "-0:$old"]); n = n - 1 }
+            o.append_move(["-disposition:$n", "attached_pic"])
+            t.run(who, [Leg { path: it.file.clone() }, Leg { path: pic.clone() }], [Leg { path: temp.clone(), opts: o }])?
+        }
+    }
+    put_over(temp, it.file)?
+    if pic != original { std.sys.Fs.remove(pic) catch { std.sys.IoError { .. } => () } }
+    if !keep { for x in it.thumbs.clone() { if have(x.str("filepath")) { c.done_with(mut it, x.str("filepath")) } } }
+}
+
+// Cutting.
+
+priv fn differs(a: f64, b: f64, by: f64) -> bool { a > 0.0 && b > 0.0 && (a - b).abs() > by }
+
+/// Cuts out chapters, times and sponsor segments, and marks the sponsor segments that stay.
+pub fn Crew.cut_out(c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops } {
+    let gone = slices("--remove-chapters", c.o.all("cut"), false)?
+    let drop = sb_choice(c.o.all("sb_remove"), true)?
+    let parts: Vec<Piece> = []
+    let hits = false
+    let real: Option<f64> = .None
+    for x in chapters_of(it.i) {
+        let p = Piece { from: x.num("start_time") ?? 0.0, to: x.num("end_time") ?? 0.0, title: x.str("title") }
+        if !x.has("end_time") { let t = c.ff("cutting")?; p.to = t.length(it.file)? }
+        for pattern in gone.titles { if rx_in(rx(pattern)?, p.title) { p.remove = true; hits = true } }
+        parts.push(p)
+    }
+    if gone.titles.len() > 0 && !hits { c.net.say(if parts.len() == 0 { "This video has no chapters to remove" } else { "No chapter matches --remove-chapters" }) }
+    let plain = parts.len()
+    let marks: Vec<Piece> = sponsor_list(it.i)
+    for m in move marks {
+        let cat = m.cats[0].cat.clone()
+        let p = m.clone()
+        if drop.contains(cat) { p.remove = true }
+        parts.push(p)
+    }
+    for s in gone.spans { parts.push(Piece { from: s.0, to: s.1, sponsor: true, remove: true, cats: [Label { cat: "manually_removed", from: s.0, to: s.1, name: "Manually removed" }] }) }
+    if parts.len() == 0 { return }
+    let long = it.i.num("duration") ?? 0.0
+    if plain == 0 {
+        let to = long
+        if to <= 0.0 { to = c.ff("cutting")?.length(it.file)? }
+        parts.insert(0, Piece { from: 0.0, to, title: it.i.str("title") }) ?? ()
+    }
+    let title = if c.o.get("sb_title") != "" { c.o.get("sb_title") } else { "[SponsorBlock]: %(category_names)l" }
+    let r = arrange(parts, title)?
+    let after: Vec<Info> = r.0.clone()
+    it.i.put("chapters", vlist(after.map { x => x.value() }))
+    let cuts = r.1.clone()
+    if cuts.len() == 0 { return }
+    if after.len() == 0 { c.net.warn("that would remove the entire video, so nothing is removed"); return }
+    let t = c.ff("cutting parts out")?
+    let was = t.length(it.file)?
+    let new = after[after.len() - 1].num("end_time") ?? 0.0
+    if differs(was, long, 1.0) {
+        if !differs(was, new, 2.0) { c.net.say("The parts seem to be cut out already"); it.i.put("duration", vnum(new)); return }
+        if !it.fresh { fail oops("can't cut: the file isn't as long as the video, so it may have been cut before") }
+    }
+    it.i.put("duration", vnum(new))
+    let times: Vec<f64> = []
+    for x in cuts { times.push(x.from); times.push(x.to) }
+    let files: Vec<(str, bool)> = [(it.file.clone(), false)]
+    for s in it.subs {
+        let p = s.1.str("filepath")
+        if !have(p) { continue }
+        if !" srt vtt ass lrc ".contains(" ${s.1.str("ext")} ") { c.net.warn("${s.1.str("ext")} subtitles can't be cut, so ${base_name(p)} no longer fits the video"); continue }
+        files.push((p, true))
+    }
+    c.net.say("Cutting out ${cuts.len()} part${if cuts.len() == 1 { "" } else { "s" }}")
+    let done: Vec<(str, str)> = []
+    for f in files {
+        let from = f.0.clone()
+        if c.o.has("keyframes") && !f.1 { from = t.keyframes("modifychapters", f.0, times)? }
+        let spans: Vec<Span> = [Span { file: from.clone() }]
+        for x in cuts {
+            let k = spans.len() - 1
+            if x.from <= 0.0 { spans[k].from = .Some(x.to); continue }
+            spans[k].to = .Some(x.from)
+            if x.to < was { spans.push(Span { file: from.clone(), from: .Some(x.to) }) }
+        }
+        let out = middle_ext(f.0, "temp")
+        t.concat("modifychapters", spans, out)?
+        if from != f.0 { std.sys.Fs.remove(from) catch { std.sys.IoError { .. } => () } }
+        done.push((f.0.clone(), out))
+    }
+    // Only now that all of it worked, replace the originals.
+    for d in done {
+        if c.o.has("keep") { let uncut = middle_ext(d.0, "uncut"); put_over(d.0, uncut)?; it.moves.push((uncut, "")) }
+        put_over(d.1, d.0)?
+    }
+}
+/// SponsorBlock's segments travel with the video as `sponsorblock_chapters`.
+pub fn sponsor_values(ps: Vec<Piece>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for p in ps {
+        let x = Info.new()
+        x.put("start_time", vnum(p.from))
+        x.put("end_time", vnum(p.to))
+        x.put("category", vstr(p.cats[0].cat))
+        x.put("title", vstr(p.title))
+        out.push(x.value())
+    }
+    vlist(out)
+}
+priv fn sponsor_list(i: Info) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if i.get("sponsorblock_chapters") is .Some(v) {
+        for m in all_at(v, "*") {
+            let x = Info.from(m)
+            let from = x.num("start_time") ?? 0.0
+            let to = x.num("end_time") ?? 0.0
+            out.push(Piece { from, to, title: x.str("title"), sponsor: true, cats: [Label { cat: x.str("category"), from, to, name: x.str("title") }] })
+        }
+    }
+    out
+}
+
+/// One file per chapter.
+pub fn Crew.split(c: Crew, it: Item) needs { std.sys.Host } fails { Oops } {
+    let list = chapters_of(it.i)
+    if list.len() == 0 { c.net.say("This video has no chapters to split by"); return }
+    let t = c.ff("splitting by chapters")?
+    c.net.say("Splitting into ${list.len()} chapters")
+    let from = it.file.clone()
+    let times: Vec<f64> = list.map { x => x.num("start_time") ?? 0.0 }
+    if c.o.has("keyframes") && list.len() > 1 { from = t.keyframes("splitchapters", it.file, times)? }
+    for k in 0..list.len() {
+        let i = it.i.clone()
+        i.put("section_number", vint(k + 1))
+        i.put("section_title", vstr(list[k].str("title")))
+        i.also(list[k], "start_time")
+        let a = list[k].num("start_time") ?? 0.0
+        let b = list[k].num("end_time") ?? t.length(it.file)?
+        i.put("section_start", vnum(a))
+        i.put("section_end", vnum(b))
+        let out = c.name("chapter", i)?
+        make_room(out)?
+        t.run("splitchapters", [Leg { path: from.clone(), opts: ["-ss", fixed(a, 3), "-t", fixed(b - a, 3)] }], [Leg { path: out, opts: copy_opts(true, "") }])?
+    }
+    if from != it.file { std.sys.Fs.remove(from) catch { std.sys.IoError { .. } => () } }
+}
+
+/// Stores a few fields in the file's extended attributes.
+pub fn Crew.xattrs(c: Crew, it: Item) needs { std.sys.Host } fails { Oops } {
+    let mac = std.os.target() is .MacOs
+    let stamp = mtime_of(it.file)
+    for kv in ["user.xdg.referrer.url=webpage_url", "user.dublincore.title=title", "user.dublincore.date=upload_date", "user.dublincore.contributor=uploader", "user.dublincore.format=format", "user.dublincore.description=description"] {
+        let p = kv.split("=")
+        let v = it.i.str(p[1])
+        if v == "" { continue }
+        if p[1] == "upload_date" && v.len() == 8 { v = "${cut(v, 0, 4)}-${cut(v, 4, 6)}-${cut(v, 6, 8)}" }
+        if on_windows() {
+            // The same thing there: a named stream inside the file.
+            std.sys.Fs.write("${it.file}:${p[0]}", std.bytes.of_str(v)) catch { e => c.net.warn("can't store ${p[1]}: $e") }
+            continue
+        }
+        let cmd = std.sys.command(if mac { "xattr" } else { "setfattr" })
+        let words: Vec<str> = if mac { ["-w", p[0].clone(), v.clone(), it.file.clone()] } else { ["-n", p[0].clone(), "-v", v.clone(), "--", it.file.clone()] }
+        for a in words { std.sys.arg(mut cmd, a) }
+        let r = std.sys.Process.run_status(cmd) catch { _ => fail oops("--xattrs needs ${if mac { "xattr" } else { "setfattr (package attr)" }}") }
+        if !went_well(r) { c.net.warn("can't store ${p[1]}: ${r.stderr.trim()}") }
+    }
+    if stamp is .Some(m) { set_mtime(it.file, m) }
+}
+
+/// Joins a playlist's files into one.
+pub fn Crew.join_all(c: Crew, files: Vec<str>, out: str) needs { std.sys.Host } fails { Oops } {
+    let t = c.ff("joining a playlist")?
+    make_room(out)?
+    if files.len() == 1 { put_over(files[0], out)?; return }
+    let kinds = ""
+    for f in files {
+        let k: Vec<str> = all_at(t.probe(f)?, "streams.*.codec_name").map { x => x.as_str() ?? "" }
+        let s = std.text.join(k, ",")
+        if kinds != "" && kinds != s { fail oops("the files use different codecs ($kinds and $s), so they can't be joined. Pick one kind with -f or --recode-video") }
+        kinds = s
+    }
+    c.net.say("Joining ${files.len()} files")
+    let spans: Vec<Span> = files.map { f => Span { file: f.clone() } }
+    t.concat("concat", spans, out)?
+    if !c.o.has("keep") { for f in files { std.sys.Fs.remove(f) catch { std.sys.IoError { .. } => () } } }
+}

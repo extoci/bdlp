@@ -1,0 +1,407 @@
+/// Choosing formats: `-f` expressions, merging, and the `-F` table.
+namespace bdlp
+
+priv enum Kind { Atom, Any, Merge, Group }
+
+/// One node of an expression; `kids` are positions in the list of nodes. The last node is the whole.
+priv struct Node { kind: Kind, name: str = "", kids: Vec<u64> = [], tests: Vec<Test> = [] }
+priv struct Test { key: str, op: str, negate: bool, or_none: bool, want: str, num: Option<f64> }
+
+pub struct Rules { audios: bool = false, videos: bool = false, merge_ext: str = "", free: bool = false }
+
+priv struct Reader { spec: str, toks: Vec<str>, at: u64, nodes: Vec<Node> }
+
+priv const NUMERIC: str = " width height asr audio_channels fps tbr abr vbr filesize filesize_approx timestamp release_timestamp duration view_count like_count dislike_count repost_count average_rating comment_count age_limit start_time end_time chapter_number season_number episode_number track_number disc_number release_year "
+
+priv fn tokens(spec: str) -> Vec<str> fails { Oops } {
+    let b: [u8] = spec
+    let out: Vec<str> = []
+    let word: str = ""
+    let at: u64 = 0
+    while at < b.len() {
+        let c = std.text.from_scalar(b[at].to_u32())
+        if c == "[" {
+            if word != "" { out.push(word); word = "" }
+            let from = at
+            let quote: u8 = 0
+            while at < b.len() && (b[at] != ']' || quote != 0) {
+                if quote == 0 && (b[at] == '"' || b[at] == '\'') { quote = b[at] } else if quote != 0 && b[at] == quote && b[at - 1] != '\\' { quote = 0 }
+                at = at + 1
+            }
+            if at >= b.len() { fail oops("a [ in -f \"$spec\" is never closed") }
+            out.push(cut(spec, from, at + 1))
+        } else if "/+,()".contains(c) {
+            if word != "" { out.push(word); word = "" }
+            out.push(c)
+        } else if c != " " {
+            let next = at + 1
+            while next < b.len() && !spec.is_char_boundary(next) { next = next + 1 }
+            word.push(cut(spec, at, next))
+            at = next
+            continue
+        }
+        at = at + 1
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+priv fn read_test(s: str) -> Test fails { Oops } {
+    let n = rx("^\\s*([\\w.-]+)\\s*(<=|>=|!=|<|>|=)(\\s*\\?)?\\s*([0-9.]+(?:[kKmMgGtTpPeEzZyY]i?[Bb]?)?)\\s*$")?
+    if n.captures(s) is .Some(c) && NUMERIC.contains(" ${rx_group(c, s, 1)} ") {
+        let t = rx_group(c, s, 4)
+        let x = number(t)
+        if x is .None { x = file_size(t) }
+        if x is .None { x = file_size("${t}B") }
+        if x is .None { fail oops("[$s]: \"$t\" isn't a number") }
+        let op = rx_group(c, s, 2)
+        return Test { key: rx_group(c, s, 1), op: if op == "!=" { "=" } else { op.clone() }, negate: op == "!=", or_none: rx_group(c, s, 3) != "", want: t, num: x }
+    }
+    let m = rx("^\\s*([a-zA-Z0-9._-]+)\\s*(!\\s*)?(\\^=|\\$=|\\*=|~=|=)\\s*(\\?\\s*)?(?:\"((?:[^\"\\\\]|\\\\.)+)\"|'((?:[^'\\\\]|\\\\.)+)'|([\\w.-]+))\\s*$")?
+    let c = m.captures(s) ?? fail oops("-f doesn't understand the filter [$s]")
+    let want = "${rx_group(c, s, 5)}${rx_group(c, s, 6)}${rx_group(c, s, 7)}"
+    let op = rx_group(c, s, 3)
+    if op == "~=" { let _ = rx(want)? } else { want = want.replace("\\\\", "\x01").replace("\\\"", "\"").replace("\\'", "'").replace("\x01", "\\") }
+    Test { key: rx_group(c, s, 1), op, negate: rx_group(c, s, 2) != "", or_none: rx_group(c, s, 4) != "", want, num: .None }
+}
+priv fn Test.passes(t: Test, f: Info) -> bool fails { Oops } {
+    let .Some(v) = f.get(t.key) else { return t.or_none }
+    if t.num is .Some(want) {
+        return (number_test(v.as_f64() ?? 0.0, t.op, want) ?? false) != t.negate
+    }
+    text_test(show_value(v), t.op, t.want)? != t.negate
+}
+
+priv fn Reader.add(mut r: Reader, move n: Node) -> u64 {
+    r.nodes.push(n)
+    r.nodes.len() - 1
+}
+priv fn Reader.wrong(r: Reader, what: str) -> Oops { oops("-f \"${r.spec}\": $what") }
+
+/// Reads selectors up to the end, a `)`, or whatever the caller has to handle itself.
+priv fn Reader.list(mut r: Reader, in_merge: bool, in_choice: bool, in_group: bool) -> Vec<u64> fails { Oops } {
+    let out: Vec<u64> = []
+    let cur: Option<u64> = .None
+    while r.at < r.toks.len() {
+        let t = r.toks[r.at].clone()
+        if t == ")" {
+            if in_group { r.at = r.at + 1 }
+            else if !in_merge && !in_choice { fail r.wrong("a ) without its (") }
+            if in_group && cur is .Some(c) { out.push(c) }
+            return if in_group { out } else { with_last(out, cur) }
+        }
+        if (in_merge && (t == "/" || t == ",")) || (in_choice && t == ",") { return with_last(out, cur) }
+        r.at = r.at + 1
+        if t == "," {
+            let c = cur ?? fail r.wrong("a comma has to follow a format")
+            out.push(c)
+            cur = .None
+        } else if t == "/" {
+            let first = cur ?? fail r.wrong("a / has to follow a format")
+            let more = r.list(false, true, false)?
+            let rest = r.add(Node { kind: .Group, kids: more })
+            cur = .Some(r.add(Node { kind: .Any, kids: [first, rest] }))
+        } else if t == "+" {
+            let first = cur ?? fail r.wrong("a + has to follow a format")
+            let more = r.list(true, false, false)?
+            if more.len() == 0 { fail r.wrong("a + needs a format after it") }
+            let rest = r.add(Node { kind: .Group, kids: more })
+            cur = .Some(r.add(Node { kind: .Merge, kids: [first, rest] }))
+        } else if t == "(" {
+            if cur is .Some(_) { fail r.wrong("a ( can't follow a format directly") }
+            let kids = r.list(false, false, true)?
+            if r.toks[r.at - 1] != ")" { fail r.wrong("a ( is never closed") }
+            cur = .Some(r.add(Node { kind: .Group, kids }))
+        } else if t.starts_with("[") {
+            let at = match cur { .Some(c) => c, .None => r.add(Node { kind: .Atom, name: "best" }) }
+            let check = read_test(cut(t, 1, t.len() - 1))?
+            r.nodes[at].tests.push(check)
+            cur = .Some(at)
+        } else { cur = .Some(r.add(Node { kind: .Atom, name: t })) }
+    }
+    if in_group { fail r.wrong("a ( is never closed") }
+    with_last(out, cur)
+}
+priv fn with_last(move out: Vec<u64>, cur: Option<u64>) -> Vec<u64> {
+    if cur is .Some(c) { out.push(c) }
+    out
+}
+
+/// What the selection sees: positions in the sorted list, narrowed by filters as it goes down.
+priv struct View { all: Vec<Info>, lopsided: bool, joined: bool }
+
+priv fn has_v(f: Info) -> bool { f.str("vcodec") != "none" }
+priv fn has_a(f: Info) -> bool { f.str("acodec") != "none" }
+
+priv fn run(nodes: Vec<Node>, at: u64, w: View, seen: Vec<u64>, r: Rules) -> Vec<Info> fails { Oops } {
+    let n = nodes[at].clone()
+    let left: Vec<u64> = []
+    for i in seen {
+        let ok = true
+        for t in n.tests { if !t.passes(w.all[i])? { ok = false } }
+        if ok { left.push(i) }
+    }
+    match n.kind {
+        .Group => {
+            let out: Vec<Info> = []
+            for k in n.kids { out.append_move(run(nodes, k, w, left, r)?) }
+            out
+        }
+        .Any => {
+            for k in n.kids {
+                let got = run(nodes, k, w, left, r)?
+                if got.len() > 0 { return got }
+            }
+            []
+        }
+        .Merge => {
+            let firsts = run(nodes, n.kids[0], w, left, r)?
+            let seconds = run(nodes, n.kids[1], w, left, r)?
+            let out: Vec<Info> = []
+            for a in firsts { for b in seconds { out.push(merge(a, b, r)) } }
+            out
+        }
+        .Atom => atom(n.name, w, left, r)?
+    }
+}
+
+priv const AUDIO_EXTS: str = " aiff alac flac m4a mka mp3 ogg opus wav "
+priv const VIDEO_EXTS: str = " avi flv mkv mov mp4 webm 3gp "
+
+priv fn atom(name: str, w: View, seen: Vec<u64>, r: Rules) -> Vec<Info> fails { Oops } {
+    let fs = w.all
+    if name == "all" {
+        let out: Vec<Info> = []
+        for k in 0..seen.len() { out.push(fs[seen[seen.len() - 1 - k]].clone()) }
+        return out
+    }
+    if name == "mergeall" {
+        let av: Vec<u64> = []
+        for i in seen { if has_v(fs[i]) || has_a(fs[i]) { av.push(i) } }
+        if av.len() == 0 { return [] }
+        let all = fs[av[av.len() - 1]].clone()
+        let k = av.len() - 1
+        while k > 0 {
+            k = k - 1
+            all = merge(all, fs[av[k]], r)
+        }
+        return [all]
+    }
+    let hits: Vec<u64> = []
+    let nth: u64 = 1
+    let best = true
+    let m = rx("^(best|worst|b|w)(video|audio|v|a)?(\\*)?(?:\\.([1-9][0-9]*))?$")?
+    if m.captures(name) is .Some(c) {
+        best = rx_group(c, name, 1).starts_with("b")
+        nth = digits(rx_group(c, name, 4)) ?? 1
+        let kind = rx_group(c, name, 2)
+        let star = rx_group(c, name, 3) != ""
+        for i in seen {
+            let v = has_v(fs[i])
+            let a = has_a(fs[i])
+            if !v && !a { continue }
+            let ok = if kind.starts_with("v") { if star { v } else { !a } } else if kind.starts_with("a") { if star { a } else { !v } } else { star || (v && a) }
+            if ok { hits.push(i) }
+        }
+        if hits.len() == 0 && kind == "" && !star && w.lopsided {
+            for i in seen { if has_v(fs[i]) || has_a(fs[i]) { hits.push(i) } }
+        }
+    } else if AUDIO_EXTS.contains(" $name ") {
+        for i in seen { if fs[i].str("ext") == name && has_a(fs[i]) { hits.push(i) } }
+    } else if VIDEO_EXTS.contains(" $name ") {
+        for i in seen { if fs[i].str("ext") == name && has_a(fs[i]) && has_v(fs[i]) { hits.push(i) } }
+        if hits.len() == 0 && !w.joined { for i in seen { if fs[i].str("ext") == name && has_v(fs[i]) { hits.push(i) } } }
+    } else if name == "mhtml" {
+        for i in seen { if fs[i].str("ext") == name && !has_a(fs[i]) && !has_v(fs[i]) { hits.push(i) } }
+    } else {
+        for i in seen { if fs[i].str("format_id") == name { hits.push(i) } }
+    }
+    if nth > hits.len() { return [] }
+    [fs[if best { hits[hits.len() - nth] } else { hits[nth - 1] }].clone()]
+}
+
+/// The formats `f` is made of: itself, or its parts.
+pub fn parts_of(f: Info) -> Vec<Info> {
+    let out: Vec<Info> = []
+    if f.get("requested_formats") is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(Info.from(items[i])) }
+        return out
+    }
+    [f.clone()]
+}
+
+priv fn joined_text(fs: Vec<Info>, key: str, once: bool) -> str {
+    let out: Vec<str> = []
+    for f in fs {
+        let s = f.str(key)
+        if s != "" && !(once && out.contains(s)) { out.push(s) }
+    }
+    std.text.join(out, "+")
+}
+priv fn total_of(fs: Vec<Info>, keys: [str]) -> f64 {
+    let t = 0.0
+    for f in fs { t = t + (first_num(f, keys) ?? 0.0) }
+    t
+}
+
+priv fn merge(a: Info, b: Info, r: Rules) -> Info {
+    let fs = parts_of(a)
+    fs.append_move(parts_of(b))
+    if !r.audios || !r.videos {
+        let got_a = false
+        let got_v = false
+        let kept: Vec<Info> = []
+        for i in 0..fs.len() {
+            let drop = !has_a(fs[i]) && !has_v(fs[i])
+            if !drop && !r.audios && has_a(fs[i]) { if got_a { drop = true } else { got_a = true } }
+            if !drop && !r.videos && has_v(fs[i]) { if got_v { drop = true } else { got_v = true } }
+            if !drop { kept.push(fs[i].clone()) }
+        }
+        fs = kept
+    }
+    if fs.len() == 1 { return fs[0].clone() }
+    let vs: Vec<Info> = fs.filter({ f => has_v(f) })
+    let asx: Vec<Info> = fs.filter({ f => has_a(f) })
+    let o = Info.new()
+    o.put("requested_formats", vlist(fs.map { f => f.value() }))
+    o.text("format", joined_text(fs, "format", false))
+    o.text("format_id", joined_text(fs, "format_id", false))
+    o.put("ext", vstr(container(vs, asx, if r.merge_ext != "" { r.merge_ext } else if r.free { "webm/mkv" } else { "" })))
+    o.text("protocol", joined_text(fs, "protocol", false))
+    o.text("language", joined_text(fs, "language", true))
+    o.text("format_note", joined_text(fs, "format_note", true))
+    let size = total_of(fs, ["filesize", "filesize_approx"])
+    if size > 0.0 { o.put("filesize_approx", vnum(size)) }
+    o.put("tbr", vnum((total_of(fs, ["tbr", "vbr", "abr"]) * 1000.0).round() / 1000.0))
+    if vs.len() == 1 {
+        for k in ["width", "height", "resolution", "fps", "dynamic_range", "vcodec", "vbr", "stretched_ratio", "aspect_ratio"] {
+            o.also(vs[0], k)
+        }
+    }
+    if asx.len() == 1 {
+        for k in ["acodec", "abr", "asr", "audio_channels"] { o.also(asx[0], k) }
+    }
+    o
+}
+
+/// The file type that can hold these streams without converting them. `prefer` is `mp4/mkv`-style.
+pub fn container(vs: Vec<Info>, asx: Vec<Info>, prefer: str) -> str {
+    let wanted: Vec<str> = if prefer == "" { [] } else { prefer.split("/") }
+    let mkv = wanted.len() == 0 || wanted.contains("mkv")
+    if mkv && (vs.len() > 1 || asx.len() > 1) { return "mkv" }
+    let v = if vs.len() > 0 { short_codec(vs[0].str("vcodec")) } else { "" }
+    let a = if asx.len() > 0 { short_codec(asx[0].str("acodec")) } else { "" }
+    let choices: Vec<str> = if wanted.len() > 0 { wanted } else { ["mp4", "webm"] }
+    for ext in choices {
+        let set: str = match ext { "mp4" => " av1 hevc avc1 mp4a ac-4 h264 aacl ec-3 ", "webm" => " av1 vp9 vp8 opus vrbs vp9x vp8x ", _ => "" }
+        if ext == "mkv" || (set != "" && set.contains(" $v ") && set.contains(" $a ")) { return ext.clone() }
+    }
+    let exts: Vec<str> = []
+    for f in vs { exts.push(f.str("ext")) }
+    let tries: Vec<str> = if wanted.len() > 0 { wanted } else { exts.clone() }
+    for f in asx { exts.push(f.str("ext")) }
+    for ext in tries {
+        for group in [" mp3 mp4 m4a m4p m4b m4r m4v ismv isma mov ", " webm weba "] {
+            let all = group.contains(" $ext ")
+            for e in exts { if !group.contains(" $e ") { all = false } }
+            if all { return ext.clone() }
+        }
+        let same = true
+        for e in exts { if e != ext { same = false } }
+        if same || ext == "mkv" { return ext.clone() }
+    }
+    if mkv { "mkv" } else { wanted[wanted.len() - 1].clone() }
+}
+priv fn short_codec(c: str) -> str { std.text.ascii_lower_str(c.split(".")[0].replace("0", "")) }
+
+/// Everything `spec` picks from sorted formats. More than one means several separate files.
+pub fn pick(fs: Vec<Info>, spec: str, r: Rules) -> Vec<Info> fails { Oops } {
+    let rd = Reader { spec: spec.clone(), toks: tokens(spec)?, at: 0, nodes: [] }
+    let top = rd.list(false, false, false)?
+    let root = rd.add(Node { kind: .Group, kids: top })
+    let only_v = true
+    let only_a = true
+    let joined = false
+    let all: Vec<u64> = []
+    for i in 0..fs.len() {
+        let v = has_v(fs[i])
+        let a = has_a(fs[i])
+        if v && a { joined = true }
+        if !(v && !a) { only_v = false }
+        if !(a && !v) { only_a = false }
+        all.push(i)
+    }
+    run(rd.nodes, root, View { all: fs.clone(), lopsided: only_v || only_a, joined }, all, r)?
+}
+
+// Tables.
+
+/// Lines up columns. Text after a tab goes to the right edge of its column; columns that are
+/// empty in every row disappear when `hide` is set.
+pub fn grid(head: Vec<str>, rows: Vec<Vec<str>>, hide: bool, rule: bool) -> str {
+    let all: Vec<Vec<str>> = [head.clone()]
+    for r in rows { all.push(r.clone()) }
+    let widths: Vec<u64> = []
+    let show: Vec<bool> = []
+    for c in 0..head.len() {
+        let body: u64 = 0
+        for r in rows { body = std.num.max(body, char_count(r[c].replace("\t", ""))) }
+        show.push(!hide || body > 0)
+        widths.push(std.num.max(body, char_count(head[c].replace("\t", ""))))
+    }
+    let out: str = ""
+    for k in 0..all.len() {
+        let line: str = ""
+        for c in 0..head.len() {
+            if !show[c] { continue }
+            let t = all[k][c].clone()
+            let gap = " ".repeat(widths[c] - char_count(t.replace("\t", "")))
+            line.push(if t.contains("\t") { "${t.replace("\t", gap)} " } else { "$t$gap " })
+        }
+        out.push(line.trim_end())
+        out.push("\n")
+        if k == 0 && rule { out.push("${"─".repeat(char_count(line) - 1)}\n") }
+    }
+    out
+}
+
+priv fn codec_cell(f: Info, key: str) -> str {
+    let c = f.str(key)
+    if c == "" { return "unknown" }
+    if c != "none" {
+        let p = c.split(".")
+        return std.text.join(p.slice(0, std.num.min(p.len(), 4)), ".")
+    }
+    if key == "vcodec" { if has_a(f) { "audio only" } else { "images" } } else if has_v(f) { "video only" } else { "" }
+}
+priv fn rounded(f: Info, key: str, tail: str) -> str {
+    let .Some(x) = f.num(key) else { return "" }
+    if x == 0.0 { "" } else { "\t${fixed(x.round_ties_even(), 0)}$tail" }
+}
+
+/// The `-F` table.
+pub fn format_table(fs: Vec<Info>, duration: f64) -> str {
+    if fs.len() == 0 { return "" }
+    let head: Vec<str> = ["ID", "EXT", "RESOLUTION", "\tFPS", "HDR", "CH", "│", "\tFILESIZE", "\tTBR", "PROTO", "│", "VCODEC", "\tVBR", "ACODEC", "\tABR", "\tASR", "MORE INFO"]
+    let rows: Vec<Vec<str>> = []
+    for f in fs {
+        if (f.num("preference") ?? 0.0) < -1000.0 { continue }
+        let res = resolution(f, "unknown")
+        let size = if f.num("filesize") is .Some(n) { " \t${bytes_text(n)}" } else if f.num("filesize_approx") is .Some(n) { "≈\t${bytes_text(n)}" } else if f.num("tbr") is .Some(t) && duration > 0.0 { "~\t${bytes_text(duration * t * 125.0)}" } else { "" }
+        let proto: str = match f.str("protocol") { "m3u8_native" | "m3u8" => "m3u8", "http_dash_segments" | "http_dash_segments_generator" => "dash", _ => f.str("protocol") }
+        let info: Vec<str> = []
+        if f.str("has_drm") == "maybe" || f.on("has_drm") { info.push(if f.str("has_drm") == "maybe" { "Maybe DRM" } else { "DRM" }) }
+        if f.str("format_note") != "" { info.push(f.str("format_note")) }
+        if f.str("container") != "" && f.str("container") != f.str("ext") { info.push(f.str("container")) }
+        let more = std.text.join(info, ", ")
+        if f.str("language") != "" { more = "[${f.str("language")}] $more" }
+        let hdr = f.str("dynamic_range")
+        rows.push([
+            f.str("format_id"), f.str("ext"), res, rounded(f, "fps", ""),
+            if hdr == "SDR" { "" } else { hdr.replace("HDR", "") }, rounded(f, "audio_channels", ""), "│", size,
+            rounded(f, "tbr", "k"), proto, "│", codec_cell(f, "vcodec"), rounded(f, "vbr", "k"), codec_cell(f, "acodec"),
+            rounded(f, "abr", "k"), if f.num("asr") is .Some(x) { "\t${unit_text(x, 1000.0, 0, "")}" } else { "" }, more,
+        ])
+    }
+    grid(head, rows, true, true)
+}

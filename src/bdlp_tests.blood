@@ -1,0 +1,185 @@
+namespace bdlp
+
+test "aes-128-cbc matches openssl" {
+    // printf 'attack at dawn, bring snacks' | openssl enc -aes-128-cbc -K 000102030405060708090a0b0c0d0e0f -iv 20*16
+    let key = std.text.from_hex("000102030405060708090a0b0c0d0e0f")?
+    let k = Aes128.new(key.view_of())
+    let ct = std.text.from_hex("09cb20d8bbdc533fad0c9f58bf470bb117ed7e0c8d4607f36782ac6d89d9d441")?
+    let iv: [u8; 16] = [32u8; 16]
+    let .Some(p) = k.cbc_decrypt(iv, ct.view_of()) else { return assert false }
+    assert std.text.from_utf8_lossy(p.view_of()) == "attack at dawn, bring snacks"
+    assert !(k.cbc_decrypt(iv, ct.view_of()[0..16]) is .Some(_))
+    assert !(k.cbc_decrypt(iv, ct.view_of()[0..15]) is .Some(_))
+}
+
+test "a cookie sealed for one host doesn't open for another" {
+    let k = derive_key("peanuts")
+    let ct = std.text.from_hex("a3c999045e826b9675c4f6efd36718ac607716481b40c352f67471dabe6595ea1fd8609b1e56579b0d85e697c1c7d301")?
+    let .Some(v) = open_value(k, "example.com", ct.view_of(), true) else { return assert false }
+    assert std.text.from_utf8_lossy(v.view_of()) == "hi there"
+    assert !(open_value(k, "evil.com", ct.view_of(), true) is .Some(_))
+    assert !(open_value(derive_key("wrong"), "example.com", ct.view_of(), true) is .Some(_))
+}
+
+test "cookie lines" {
+    assert unix_expiry(0) == 0
+    assert unix_expiry(13_443_538_698_555_862) == 1_799_065_098
+    assert (netscape(".a.com", "k", "v", "/", 5, true) ?? "") == ".a.com\tTRUE\t/\tTRUE\t5\tk\tv\n"
+    assert !(netscape("a.com", "k", "v\nevil.com\tTRUE", "/", 5, true) is .Some(_))
+}
+
+test "youtube links" {
+    let id = "jNQXAC9IVRw"
+    for u in ["https://www.youtube.com/watch?v=$id", "https://m.youtube.com/watch?a=1&v=$id&t=3#x", "https://youtu.be/$id?si=q", "http://youtube.com/shorts/$id", "https://www.youtube-nocookie.com/embed/$id"] {
+        assert (youtube_id(u) ?? "") == id
+    }
+    for u in ["https://youtube.com.evil.com/watch?v=$id", "https://youtube.com/watch?v=short", "https://youtu.be/", "https://example.com/watch?v=$id"] {
+        assert !(youtube_id(u) is .Some(_))
+    }
+}
+
+test "vimeo links" {
+    assert (vimeo_id("https://vimeo.com/123/abcdef") ?? ("", "")) == ("123", "abcdef")
+    assert (vimeo_id("https://player.vimeo.com/video/123?h=ff&x=1") ?? ("", "")) == ("123", "ff")
+    assert (vimeo_id("https://vimeo.com/channels/staff/123") ?? ("", "")) == ("123", "")
+    assert !(vimeo_id("https://vimeo.com/about") is .Some(_))
+}
+
+test "relative links" {
+    assert resolve("https://a.com/x/y.m3u8?q=/z", "s.ts") == "https://a.com/x/s.ts"
+    assert resolve("https://a.com/x/y/z", "../s.ts") == "https://a.com/x/s.ts"
+    assert resolve("https://a.com/x", "../../../s.ts") == "https://a.com/s.ts"
+    assert resolve("https://a.com", "s.ts") == "https://a.com/s.ts"
+    assert resolve("https://a.com/x/y", "/s.ts") == "https://a.com/s.ts"
+    assert resolve("https://a.com/x/y", "//b.com/s.ts") == "https://b.com/s.ts"
+}
+
+test "links on a page" {
+    let html = "<meta content=\"https:\\/\\/c.com\\/a.mp4?x=1&amp;y=2\" property=\"og:video\"><video src='/v/b.webm'></video><a href=\"logo.png\">x</a><script>{\"u\":\"https:\\/\\/c.com\\/m.m3u8\"}</script>"
+    let l = media_links(html, "https://h.com/p/")
+    assert l.len() == 3
+    assert l[0] == "https://c.com/a.mp4?x=1&y=2"
+    assert l.any({ u => u == "https://h.com/v/b.webm" })
+    assert l.any({ u => u == "https://c.com/m.m3u8" })
+}
+
+test "broken mp4 files fail cleanly" {
+    provide { std.sys.MemFs } {
+        for hex in ["", "00", "000000086d6f6f76", "ffffffff6d6f6f76", "000000016d6f6f760000000000000000", "0000000c6d6f6f6600000000", "000000106d6f6f76000000087472616b"] {
+            std.sys.Fs.write("/a", std.text.from_hex(hex)?)?
+            let r = try mp4_join(["/a"], "/b")
+            assert r is .Err(_)
+        }
+    }
+}
+
+priv fn info(json: str) -> Info fails { Oops } { Info.from(std.json.Value.parse(json) catch { _ => fail oops("bad test JSON") }) }
+
+test "what counts as YouTube" {
+    for u in ["https://www.youtube.com/@a/videos", "https://music.youtube.com/playlist?list=PLx", "ytsearch5:cats", "https://youtu.be/jNQXAC9IVRw"] { assert for_youtube(u) }
+    for u in ["https://youtube.com.evil.com/@a", "https://example.com/?u=youtube.com", "cats"] { assert !for_youtube(u) }
+}
+
+test "file names can't leave their folder" {
+    let i = info(r#"{"id":"1","title":"../../etc/%(id)s\n\u001b[31mpasswd","ext":"mp4"}"#)?
+    let name = fill("a/%(title)s.%(ext)s", i, Naming { file: true })?
+    assert name.starts_with("a/") && name.split("/").len() == 2
+    assert !name.contains("\n") && !name.contains("\x1b") && name.contains("%(id)s")
+    let up = info(r#"{"title":"..","id":".."}"#)?
+    assert fill("%(title)s/%(id)s/x", up, Naming { file: true })? == "__/__/x"
+    assert fill("../%(title).2s/x", up, Naming { file: true })? == "../__/x"
+}
+
+test "templates" {
+    let i = info(r#"{"id":"x1","title":"A b","n":3,"upload_date":"20240131","duration":3725,"tags":["p","q"],"formats":[{"h":1},{"h":2}],"chan":null}"#)?
+    for kv in [("%(title)s-%(id)s", "A b-x1"), ("%(n)03d", "003"), ("%(n+4)d", "7"), ("%(upload_date>%Y-%m)s", "2024-01"), ("%(chan,title)s", "A b"), ("%(chan|none)s", "none"), ("%(chan)s", "NA"),
+        ("%(tags)l", "p, q"), ("%(formats.-1.h)s", "2"), ("%(title.0)s", "A"), ("%(chan&yes|no)s", "no"), ("%(id&got {})s", "got x1"), ("100%%", "100%"), ("%(title)q", if on_windows() { "\"A b\"" } else { "'A b'" })] {
+        let got = fill(kv.0, i, Naming {})?
+        assert got == kv.1
+    }
+}
+
+test "filters" {
+    let i = info(r#"{"title":"Cats and dogs","duration":90,"like_count":10,"is_live":false,"channel":"Zoo"}"#)?
+    for f in ["duration>60", "duration < 2:00 & like_count >= 10", "title ~= (?i)cats", "title *= dogs", "!is_live", "channel = Zoo", "view_count >? 5", "!nothing"] { assert matches(f, i, "")? }
+    for f in ["duration>90", "is_live", "title ^= dogs", "channel != Zoo", "view_count > 5", "duration>60 & is_live"] { assert !matches(f, i, "")? }
+}
+
+priv fn some_formats() -> Vec<Info> fails { Oops } {
+    let out: Vec<Info> = []
+    for j in [r#"{"format_id":"18","url":"u","ext":"mp4","height":360,"width":640,"vcodec":"avc1.42","acodec":"mp4a.40.2","tbr":500}"#,
+        r#"{"format_id":"140","url":"u","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","tbr":130}"#, r#"{"format_id":"251","url":"u","ext":"webm","vcodec":"none","acodec":"opus","tbr":130}"#,
+        r#"{"format_id":"136","url":"u","ext":"mp4","height":720,"width":1280,"vcodec":"avc1.64","acodec":"none","tbr":1500}"#, r#"{"format_id":"137","url":"u","ext":"mp4","height":1080,"width":1920,"vcodec":"avc1.64","acodec":"none","tbr":3000}"#,
+        r#"{"format_id":"313","url":"u","ext":"webm","height":2160,"width":3840,"vcodec":"vp9","acodec":"none","tbr":15000}"#] {
+        let f = info(j)?
+        complete(mut f, 100.0)
+        out.push(f)
+    }
+    out
+}
+priv fn picked(spec: str, order: Vec<str>) -> str fails { Oops } {
+    let fs = sort_formats(some_formats()?, order, "", false, false)?
+    let ids: Vec<str> = pick(fs, spec, Rules { audios: false, videos: false, merge_ext: "", free: false })?.map { f => "${f.str("format_id")}.${f.str("ext")}" }
+    std.text.join(ids, " ")
+}
+test "choosing formats" {
+    assert picked("bv*+ba/b", [])? == "313+251.webm"
+    assert picked("bv*+ba/b", ["res:1080"])? == "137+251.mkv" || picked("bv*+ba/b", ["res:1080"])? == "137+251.mp4"
+    assert picked("bv[height<=720][ext=mp4]+ba[ext=m4a]", [])? == "136+140.mp4"
+    assert picked("b", [])? == "18.mp4"
+    assert picked("140,251", [])? == "140.m4a 251.webm"
+    assert picked("nope/18", [])? == "18.mp4"
+    assert picked("nope", [])? == ""
+    assert picked("bv*+ba/b", ["ext"])?.ends_with(".mp4")
+}
+
+test "options" {
+    let o = Options.new()
+    o.read(["-xq", "--audio-format=mp3", "-fbest", "--no-mtime", "--write-subs", "--no-write-subs", "-I", "1:3", "--alias", "small", "-r 480", "--small", "--", "-odd-id"], 0)?
+    assert o.has("extract") && o.has("quiet") && o.get("audio_format") == "mp3" && o.get("format") == "best"
+    assert !o.has("subs") && o.get("items") == "1:3" && o.get("height") == "480"
+    assert o.urls.len() == 1 && o.urls[0] == "-odd-id"
+    for bad in [["--nope"], ["--output"], ["-u"]] { let q = Options.new(); assert (try { q.read([bad[0].clone()], 0)? }) is .Err(_) }
+    assert shell_words("a 'b c' \"d \\\" e\" f\\ g # no")? == ["a", "b c", "d \" e", "f g"]
+}
+
+test "playlist positions" {
+    for kv in [("1,3,5-6", "1 3 5 6"), ("-2:", "9 10"), ("::-4", "10 6 2"), ("2:8:3", "2 5 8"), ("12", "")] {
+        let xs: Vec<str> = positions(stretches(kv.0)?, 10).map { n => "$n" }
+        assert std.text.join(xs, " ") == kv.1
+    }
+}
+
+test "cutting moves the chapters after it" {
+    let r = arrange([Piece { from: 0.0, to: 10.0, title: "a" }, Piece { from: 10.0, to: 30.0, title: "b" }, Piece { from: 5.0, to: 12.0, sponsor: true, remove: true, cats: [Label { cat: "sponsor", from: 5.0, to: 12.0, name: "Sponsor" }] }], "%(name)s")?
+    assert r.1.len() == 1 && r.0.len() == 2
+    assert r.0[0].num("end_time") == .Some(5.0)
+    assert r.0[1].num("start_time") == .Some(5.0) && r.0[1].num("end_time") == .Some(23.0) && r.0[1].str("title") == "b"
+}
+
+test "hls playlists" {
+    let t = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"En, main\",DEFAULT=YES,URI=\"en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.64,mp4a.40\",RESOLUTION=1280x720,FRAME-RATE=29.970,AUDIO=\"a\"\nv/720.m3u8\n"
+    let f = hls_formats(t, "https://h.com/p/master.m3u8")?.0
+    assert f.len() == 2
+    assert f.any({ x => x.str("url") == "https://h.com/p/en.m3u8" && x.str("vcodec") == "none" })
+    assert f.any({ x => x.str("url") == "https://h.com/p/v/720.m3u8" && x.int("height") == 720 && x.str("acodec") == "none" })
+    let s = hls_segments("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"100@0\"\n#EXT-X-BYTERANGE:50@100\na.mp4\n#EXT-X-BYTERANGE:25\na.mp4\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\nb.ts\n#EXT-X-ENDLIST\n", "https://h.com/x.m3u8")?
+    assert s.ended && s.segs.len() == 4
+    assert s.segs[0].init && s.segs[0].len == 100
+    assert s.segs[1].from == 100 && s.segs[2].from == 150 && s.segs[2].len == 25
+    assert s.segs[3].key == "https://h.com/k" && s.segs[3].iv[15] == 9 && !s.segs[3].ranged
+    assert !hls_segments("#EXTM3U\na.ts\n", "https://h.com/x")?.ended
+    assert (try { hls_segments("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\na.ts\n#EXT-X-ENDLIST", "https://h.com/x")? }) is .Err(_)
+}
+
+test "nothing internal or signed-in ends up in the info file" {
+    let v = tidy_json(info(r#"{"id":"1","__secret":1,"x":null,"filename":"f","formats":[{"format_id":"1","__works":true}]}"#)?, true)
+    let text = json_text(v, true, 0)
+    assert !text.contains("__") && !text.contains("filename") && !text.contains("null") && text.contains("format_id")
+}
+
+test "quoting for cmd.exe" {
+    assert cmd_quote("a b & c") == "\"a b & c\""
+    assert cmd_quote("say \"hi\" 100%") == "\"say \"\"hi\"\" 100%%cd:~,%\""
+    assert cmd_quote("C:\\x\\") == "\"C:\\x\\\\\""
+}

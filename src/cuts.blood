@@ -1,0 +1,270 @@
+/// Chapters: marking and cutting them, and what SponsorBlock knows about a video.
+namespace bdlp
+
+/// A stretch of a video. Sponsor segments carry the categories that overlap there.
+@derive(Eq)
+pub struct Piece {
+    from: f64, to: f64, title: str = "",
+    sponsor: bool = false, cats: Vec<Label> = [],
+    /// To be cut out.
+    remove: bool = false,
+    was_cut: bool = false,
+    /// The first cut inside this part.
+    first_cut: Option<u64> = .None,
+    /// Position in the original list; settles ties.
+    order: u64 = 0,
+}
+/// One category, with the time its segment had before cutting.
+@derive(Eq)
+pub struct Label { cat: str, from: f64, to: f64, name: str }
+
+priv const TINY: f64 = 1.0
+pub const SB_CATS: str = "sponsor=Sponsor|intro=Intermission/Intro Animation|outro=Endcards/Credits|selfpromo=Unpaid/Self Promotion|preview=Preview/Recap|filler=Filler Tangent|interaction=Interaction Reminder|music_offtopic=Non-Music Section|hook=Hook/Greetings|poi_highlight=Highlight|chapter=Chapter"
+
+priv fn sb_name(cat: str) -> str {
+    for kv in SB_CATS.split("|") { if kv.starts_with("$cat=") { return cut(kv, cat.len() + 1, kv.len()) } }
+    ""
+}
+/// `sponsor,intro`, `all,-filler`... as a list of categories.
+pub fn sb_choice(given: Vec<str>, removing: bool) -> Vec<str> fails { Oops } {
+    let every: Vec<str> = []
+    for kv in SB_CATS.split("|") {
+        let c = kv.split("=")[0].clone()
+        if !(removing && (c == "poi_highlight" || c == "chapter")) { every.push(c) }
+    }
+    let out: Vec<str> = []
+    for w in std.text.join(given, ",").split(",") {
+        let word = std.text.ascii_lower_str(w.trim())
+        if word == "" { continue }
+        let minus = word.starts_with("-")
+        if minus { word = cut(word, 1, word.len()) }
+        let some: Vec<str> = if word == "all" { every.clone() } else if word == "default" { every.filter({ c => !(removing && c == "filler") }) } else { [word] }
+        for c in some {
+            if !every.contains(c) { fail oops(if removing && sb_name(c) != "" { "SponsorBlock category $c can only be marked, not removed" } else { "there is no SponsorBlock category \"$c\"" }) }
+            if minus { out = out.filter({ x => x != c }) } else if !out.contains(c) { out.push(c.clone()) }
+        }
+    }
+    out
+}
+
+priv fn jfloat(v: std.json.Value, path: str) -> f64 { let x = jat(v, path) ?? return 0.0; x.as_f64() ?? 0.0 }
+
+/// The segments people reported for a YouTube video.
+pub fn sponsor_parts(n: Net, api: str, cats: Vec<str>, id: str, duration: f64) -> Vec<Piece> needs { std.sys.Host } fails { Oops } {
+    let base = if api == "" { "https://sponsor.ajay.app" } else if api.contains("://") { api.clone() } else { "https://$api" }
+    while base.ends_with("/") { base = cut(base, 0, base.len() - 1) }
+    // Only the start of the id's hash is sent, so the server can't tell which video this is.
+    let hash = std.text.to_hex(std.crypto.sha256(id).to_vec())
+    let anon = n.clone()
+    anon.jar = ""
+    let url = "$base/api/skipSegments/${cut(hash, 0, 4)}?service=YouTube&categories=${percent(vstrs(cats).encode())}&actionTypes=${percent("[\"skip\",\"poi\",\"chapter\"]")}"
+    let r = anon.fetch_any(url, [], .None)?
+    let out: Vec<Piece> = []
+    if r.status == 404 { return out }
+    if r.status >= 400 { fail status_oops(url, r.status) }
+    let odd = false
+    for v in all_at(r.json()?, "*") {
+        if jstr(v, "videoID") != id { continue }
+        for s in all_at(v, "segments.*") {
+            let from = jfloat(s, "segment.0")
+            let to = jfloat(s, "segment.1")
+            let cat = jstr(s, "category")
+            // This means "the whole video", which isn't a stretch of it.
+            if from == 0.0 && to == 0.0 { continue }
+            if from <= 1.0 { from = 0.0 }
+            if cat == "poi_highlight" { to = to + 1.0 }
+            if duration > 0.0 && duration - to <= 1.0 { to = duration }
+            let long = jfloat(s, "videoDuration")
+            let off = if long > 0.0 { (duration - long).abs() } else { 0.0 }
+            if !(off < 1.0 || (off < 5.0 && off / (to - from) < 0.05)) { odd = true; continue }
+            let title = if cat == "chapter" { jstr(s, "description") } else { sb_name(cat) }
+            out.push(Piece { from, to, title, sponsor: true, cats: [Label { cat, from, to, name: title.clone() }] })
+        }
+    }
+    if odd { n.warn("some SponsorBlock segments belong to another version of this video and are left out") }
+    out
+}
+
+priv struct Table { cuts: Vec<Piece>, done: Vec<Piece> }
+
+priv fn Table.cut(mut w: Table, c: Piece) -> u64 {
+    let n = w.cuts.len()
+    if n > 0 && w.cuts[n - 1].to >= c.from { w.cuts[n - 1].to = w.cuts[n - 1].to.max(c.to); return n - 1 }
+    w.cuts.push(c.clone())
+    n
+}
+priv fn Table.chapter(mut w: Table, c: Piece) {
+    // Cuts inside the chapter make it shorter. Later cuts merge into the first one's place.
+    let gone = 0.0
+    for i in (c.first_cut ?? w.cuts.len())..w.cuts.len() {
+        if w.cuts[i].from >= c.to { break }
+        if w.cuts[i].to > c.from { gone = gone + w.cuts[i].to.min(c.to) - w.cuts[i].from.max(c.from) }
+    }
+    let long = c.to - c.from - gone
+    if long <= 0.0 { return }
+    let start = if w.done.len() > 0 { w.done[w.done.len() - 1].to } else { 0.0 }
+    let d = c.clone()
+    d.first_cut = .None
+    d.from = start
+    d.to = start + long
+    w.done.push(d)
+}
+priv fn Table.put(mut w: Table, c: Piece) { if c.remove { let _ = w.cut(c) } else { w.chapter(c) } }
+
+priv fn take_first(mut xs: Vec<Piece>) -> Option<Piece> {
+    if xs.len() == 0 { return .None }
+    let best: u64 = 0
+    for i in 1..xs.len() { if xs[i].from < xs[best].from || (xs[i].from == xs[best].from && xs[i].order < xs[best].order) { best = i } }
+    let got = xs.swap_remove(best) catch { std.NotFound {} => return .None }
+    .Some(got)
+}
+
+/// Works out the chapters left after cutting, with overlapping sponsor segments split up, and the
+/// merged cuts. `name` turns a sponsor chapter into its title.
+pub fn arrange(given: Vec<Piece>, sb_title: str) -> (Vec<Info>, Vec<Piece>) fails { Oops } {
+    let queue = given.clone()
+    for i in 0..queue.len() { queue[i].order = i }
+    let w = Table { cuts: [], done: [] }
+    let .Some(cur) = take_first(mut queue) else { return ([], []) }
+    while take_first(mut queue) is .Some(next) {
+        let c = next
+        if cur.to <= c.from { w.put(cur); cur = c; continue }
+        if cur.remove {
+            if c.remove { cur.to = cur.to.max(c.to) }
+            else if cur.to < c.to { c.from = cur.to; c.was_cut = true; queue.push(c) }
+        } else if c.remove {
+            cur.was_cut = true
+            if cur.to <= c.to {
+                cur.to = c.from
+                w.chapter(cur)
+                cur = c
+                continue
+            }
+            // The cut is inside. A sponsor chapter whose categories change there becomes two.
+            if cur.sponsor {
+                let after = cur.clone()
+                after.from = c.to
+                after.cats = cur.cats.filter({ t => t.to > c.to })
+                cur.cats = cur.cats.filter({ t => t.from < c.from })
+                if cur.cats != after.cats {
+                    queue.push(after)
+                    cur.to = c.from
+                    w.chapter(cur)
+                    cur = c
+                    continue
+                }
+            }
+            let at = w.cut(c)
+            if cur.first_cut is .None { cur.first_cut = .Some(at) }
+        } else if cur.sponsor && !c.sponsor {
+            if cur.to < c.to { c.from = cur.to; c.was_cut = true; queue.push(c) }
+        } else {
+            cur.was_cut = true
+            c.was_cut = true
+            if cur.to > c.to {
+                let after = cur.clone()
+                after.from = c.to
+                queue.push(after)
+            } else if c.to > cur.to {
+                let after = c.clone()
+                after.from = cur.to
+                after.order = cur.order
+                queue.push(after)
+                c.to = cur.to
+            }
+            if cur.sponsor {
+                let both = cur.cats.clone()
+                both.append_cloned(c.cats)
+                c.cats = both
+            }
+            if cur.first_cut is .Some(k) { c.first_cut = .Some(k) }
+            cur.to = c.from
+            w.chapter(cur)
+            cur = c
+        }
+    }
+    w.put(cur)
+    (tidy(w.done, sb_title)?, w.cuts)
+}
+
+/// Merges the slivers that cutting leaves into a neighbour, and names sponsor chapters.
+priv fn tidy(given: Vec<Piece>, sb_title: str) -> Vec<Info> fails { Oops } {
+    let xs = given.clone()
+    let out: Vec<Info> = []
+    for i in 0..xs.len() {
+        let c = xs[i].clone()
+        let last = i + 1 == xs.len()
+        if (c.was_cut || c.sponsor) && c.to - c.from < TINY {
+            if out.len() == 0 {
+                if !last { xs[i + 1].from = c.from; continue }
+            } else {
+                let k = out.len() - 1
+                if !last {
+                    let before = out[k].has("categories")
+                    let after = xs[i + 1].sponsor
+                    if (!c.sponsor && before && !after) || (c.sponsor && !before && after) { xs[i + 1].from = c.from; continue }
+                }
+                out[k].put("end_time", vnum(c.to))
+                continue
+            }
+        }
+        let o = Info.new()
+        o.put("start_time", vnum(c.from))
+        o.put("end_time", vnum(c.to))
+        o.put("title", vstr(c.title))
+        if c.sponsor && c.cats.len() > 0 {
+            let least = c.cats[0].clone()
+            let ids: Vec<str> = []
+            let names: Vec<str> = []
+            for t in c.cats {
+                if t.to - t.from < least.to - least.from { least = t.clone() }
+                if !ids.contains(t.cat) { ids.push(t.cat.clone()) }
+                if !names.contains(t.name) { names.push(t.name.clone()) }
+            }
+            o.put("category", vstr(least.cat))
+            o.put("categories", vstrs(ids))
+            o.put("name", vstr(least.name))
+            o.put("category_names", vstrs(names))
+            o.put("title", vstr(fill(sb_title, o, Naming {})?))
+            if out.len() > 0 {
+                let k = out.len() - 1
+                if out[k].has("categories") && out[k].str("title") == o.str("title") { out[k].put("end_time", vnum(c.to)); continue }
+            }
+        }
+        out.push(o)
+    }
+    out
+}
+
+/// Time ranges and title patterns from `--remove-chapters` or `--download-sections`.
+pub struct Slices { titles: Vec<str>, spans: Vec<(f64, f64)>, from_url: bool }
+
+pub fn slices(flag: str, given: Vec<str>, sections: bool) -> Slices fails { Oops } {
+    let out = Slices { titles: [], spans: [], from_url: false }
+    let m = rx("^(?:(-?)([^-]+))?\\s*-\\s*(?:(-?)([^-]+))?$")?
+    for g in given {
+        if sections && g == "*from-url" { out.from_url = true; continue }
+        if !g.starts_with("*") { let _ = rx(g)?; out.titles.push(g.clone()); continue }
+        for one in cut(g, 1, g.len()).split(",") {
+            let r = one.trim()
+            let wrong = oops("$flag: \"$r\" isn't a time range. It looks like *10:15-20:00 or *1:00:00-inf")
+            if r == "-" { fail wrong }
+            let c = m.captures(r) ?? fail wrong
+            let from = when_text(rx_group(c, r, 2), 0.0) ?? fail wrong
+            let to = when_text(rx_group(c, r, 4), 1.0e18) ?? fail wrong
+            if rx_group(c, r, 1) != "" || rx_group(c, r, 3) != "" {
+                if !sections { fail oops("$flag doesn't take times counted from the end") }
+                if rx_group(c, r, 1) != "" { from = 0.0 - from }
+                if rx_group(c, r, 3) != "" { to = 0.0 - to }
+                if to <= -1.0e18 { fail wrong }
+            }
+            out.spans.push((from, to))
+        }
+    }
+    out
+}
+priv fn when_text(s: str, usual: f64) -> Option<f64> {
+    let t: str = s.trim()
+    if t == "" { return .Some(usual) }
+    if t == "inf" || t == "infinite" { .Some(1.0e18) } else { duration_text(t) }
+}

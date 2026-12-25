@@ -1,0 +1,169 @@
+/// Deciding which videos to take: --match-filters, dates and playlist positions.
+namespace bdlp
+
+/// Fields that only exist once a format is picked, so an early check can't hold their absence
+/// against a video.
+pub const FORMAT_FIELDS: str = " url ext format format_id format_note width height aspect_ratio resolution dynamic_range tbr abr acodec asr audio_channels vbr fps vcodec container filesize filesize_approx protocol fragments preference language language_preference quality source_preference has_drm stretched_ratio "
+
+/// `missing_ok`: field names in spaces, or `*` for all of them.
+pub fn matches(filter: str, i: Info, missing_ok: str) -> bool fails { Oops } {
+    let b: [u8] = filter
+    let from: u64 = 0
+    let all = true
+    for at in 0..b.len() + 1 {
+        if at < b.len() && !(b[at] == '&' && !(at > 0 && b[at - 1] == '\\')) { continue }
+        if !test_one(cut(filter, from, at).replace("\\&", "&").trim(), i, missing_ok)? { all = false }
+        from = at + 1
+    }
+    all
+}
+
+priv const OPS: str = "*= ^= $= ~= <= < >= > ="
+
+priv fn test_one(part: str, i: Info, missing_ok: str) -> bool fails { Oops } {
+    let b: [u8] = part
+    let at: u64 = 0
+    let unary_not = part.starts_with("!")
+    if unary_not { at = 1; while at < b.len() && b[at] == ' ' { at = at + 1 } }
+    let k = at
+    while at < b.len() && (std.text.is_ascii_lower(b[at]) || b[at] == '_') { at = at + 1 }
+    let key = cut(part, k, at)
+    if key == "" { fail oops("I don't understand the filter \"$part\"") }
+    let may_miss = missing_ok == "*" || missing_ok.contains(" $key ")
+    let rest = cut(part, at, part.len()).trim_start()
+    if rest == "" {
+        let .Some(v) = i.get(key) else { return may_miss || unary_not }
+        let yes = v.as_bool() ?? true
+        return if unary_not { v is .Bool { .. } && !yes } else { yes }
+    }
+    if unary_not { fail oops("I don't understand the filter \"$part\"") }
+    let negate = rest.starts_with("!")
+    if negate { rest = cut(rest, 1, rest.len()).trim_start() }
+    let op = ""
+    for o in OPS.split(" ") { if op == "" && rest.starts_with(o) { op = o.clone() } }
+    if op == "" { fail oops("I don't understand the filter \"$part\"") }
+    rest = cut(rest, op.len(), rest.len()).trim_start()
+    let or_none = rest.starts_with("?")
+    if or_none { rest = cut(rest, 1, rest.len()).trim_start() }
+    if rest.len() > 2 && (rest.starts_with("\"") || rest.starts_with("'")) && rest.ends_with(cut(rest, 0, 1)) {
+        let q = cut(rest, 0, 1)
+        rest = cut(rest, 1, rest.len() - 1).replace("\\$q", q)
+    }
+    if rest == "" { fail oops("the filter \"$part\" compares with nothing") }
+    let .Some(v) = i.get(key) else { return may_miss || or_none }
+    let hit = if v is .Str { value } { text_test(value, op, rest)? }
+    else if v is .List { items } {
+        if op != "*=" { fail oops("$key is a list, so only *= works on it") }
+        let found = false
+        for x in 0..items.len() { if (items[x].as_str() ?? "") == rest { found = true } }
+        found
+    }
+    else {
+        let x = if v is .Bool { value } { if value { 1.0 } else { 0.0 } } else { v.as_f64() ?? 0.0 }
+        let y = whole_number(rest)
+        if y is .None { y = file_size(rest) }
+        if y is .None { y = file_size("${rest}B") }
+        if y is .None { y = duration_text(rest) }
+        let .Some(want) = y else {
+            if op == "=" { return negate }
+            fail oops("\"$rest\" isn't a number, but $key is")
+        }
+        number_test(x, op, want) ?? fail oops("$op only works on text, and $key is a number")
+    }
+    hit != negate
+}
+priv fn whole_number(s: str) -> Option<f64> {
+    let n = std.num.parse_i64(s) catch { _ => return .None }
+    .Some(n.to_f64())
+}
+pub fn number_test(x: f64, op: str, y: f64) -> Option<bool> {
+    match op { "<" => .Some(x < y), "<=" => .Some(x <= y), ">" => .Some(x > y), ">=" => .Some(x >= y), "=" => .Some(x == y), _ => .None }
+}
+pub fn text_test(s: str, op: str, want: str) -> bool fails { Oops } {
+    match op {
+        "=" => s == want
+        "*=" => s.contains(want)
+        "^=" => s.starts_with(want)
+        "$=" => s.ends_with(want)
+        "~=" => rx_in(rx(want)?, s)
+        "<" => std.text.cmp(s, want) == .Less
+        "<=" => std.text.cmp(s, want) != .Greater
+        ">" => std.text.cmp(s, want) == .Greater
+        _ => std.text.cmp(s, want) != .Less
+    }
+}
+
+/// `20240131`, `today`, `yesterday`, `now-2weeks`... as a day number. `now` is in seconds.
+pub fn day_text(s: str, now: i64) -> Option<i64> {
+    if s == "now" || s == "today" { return .Some(floor_div(now, 86400)) }
+    if s == "yesterday" { return .Some(floor_div(now, 86400) - 1) }
+    let m = rx("^(.+)([+-])([0-9]+)(microsecond|second|minute|hour|day|week|month|year)s?$") catch { _ => return .None }
+    if m.captures(s) is .Some(c) {
+        let .Some(base) = day_text(rx_group(c, s, 1), now) else { return .None }
+        let n = (digits(rx_group(c, s, 3)) ?? 0).to_i64()
+        if rx_group(c, s, 2) == "-" { n = 0 - n }
+        let start = rx_group(c, s, 1)
+        // Hours count from the present moment, or from midnight of a given day.
+        let secs = if start.starts_with("now") || start.starts_with("today") || start.starts_with("yesterday") { base * 86400 + floor_mod(now, 86400) } else { base * 86400 }
+        return match rx_group(c, s, 4) {
+            "day" => .Some(base + n), "week" => .Some(base + n * 7)
+            "month" => .Some(shift_months(base, n)), "year" => .Some(shift_months(base, n * 12))
+            "hour" => .Some(floor_div(secs + n * 3600, 86400)), "minute" => .Some(floor_div(secs + n * 60, 86400))
+            "second" => .Some(floor_div(secs + n, 86400)), _ => .Some(base)
+        }
+    }
+    day_secs(s).map({ move x => floor_div(x, 86400) })
+}
+priv fn shift_months(day: i64, n: i64) -> i64 { std.time.days_from_civil(std.time.add_months(std.time.civil_from_days(day), n)) }
+
+/// One piece of `--playlist-items`: a position or a range, counted from 1.
+pub struct Stretch { from: Option<i64>, to: Option<i64>, step: i64, single: bool }
+
+pub fn stretches(spec: str) -> Vec<Stretch> fails { Oops } {
+    let out: Vec<Stretch> = []
+    let m = rx("^([+-]?[0-9]+)?([:-]([+-]?[0-9]+|inf(?:inite)?)?(?::([+-]?[0-9]+))?)?$")?
+    for part in spec.split(",") {
+        let c = m.captures(part) ?? fail oops("\"$part\" isn't a playlist position or range like 3, 5:10 or -5:")
+        let from = whole_i64(rx_group(c, part, 1))
+        let to = rx_group(c, part, 3)
+        let ranged = rx_group(c, part, 2) != ""
+        if part == "" || (!ranged && from is .None) { fail oops("\"$spec\" has an empty position") }
+        let step = whole_i64(rx_group(c, part, 4)) ?? 1
+        if step == 0 { fail oops("the step in \"$part\" can't be 0") }
+        out.push(Stretch { from, to: if ranged { whole_i64(to) } else { from }, step, single: !ranged })
+    }
+    out
+}
+priv fn whole_i64(s: str) -> Option<i64> {
+    let t = if s.starts_with("+") { cut(s, 1, s.len()) } else { s.clone() }
+    let n = std.num.parse_i64(t) catch { _ => return .None }
+    .Some(n)
+}
+
+/// How many entries must be known to resolve these ranges, or `None` for all of them.
+pub fn reach(xs: Vec<Stretch>) -> Option<u64> {
+    let top: i64 = 0
+    for x in xs {
+        let a = x.from ?? (if x.step > 0 { 1i64 } else { return .None })
+        let b = x.to ?? (if x.step > 0 { return .None } else { 1i64 })
+        if a < 0 || b < 0 { return .None }
+        top = std.num.max(top, std.num.max(a, b))
+    }
+    .Some(top.to_u64())
+}
+
+/// The positions (from 1) that `xs` pick out of `total` entries, in order.
+pub fn positions(xs: Vec<Stretch>, total: u64) -> Vec<u64> {
+    let n = total.to_i64()
+    let out: Vec<u64> = []
+    for x in xs {
+        let i = match x.from { .Some(v) => if v >= 0 { v - 1 } else { n + v }, .None => if x.step > 0 { 0i64 } else { n - 1 } }
+        let stop = match x.to { .Some(v) => if v >= 0 { v - 1 } else { n + v }, .None => if x.step > 0 { n - 1 } else { 0i64 } }
+        while (x.step > 0 && i <= stop) || (x.step < 0 && i >= stop) {
+            if x.step > 0 && i >= n { break }
+            if i >= 0 && i < n { out.push((i + 1).to_u64()) }
+            i = i + x.step
+        }
+    }
+    out
+}

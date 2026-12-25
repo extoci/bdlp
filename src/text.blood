@@ -1,0 +1,282 @@
+/// Text helpers shared by templates, filters and format selection.
+namespace bdlp
+
+/// The code points of `s`.
+pub fn chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let x: u32 = c
+        out.push(x)
+    }
+    out
+}
+pub fn from_chars(cs: [u32]) -> str {
+    let s: str = ""
+    for c in cs { std.text.push_scalar(mut s, c) }
+    s
+}
+/// The first `n` characters.
+pub fn head_chars(s: str, n: u64) -> str {
+    let out: str = ""
+    let k: u64 = 0
+    for c in s.chars() {
+        if k >= n { break }
+        std.text.push_scalar(mut out, c)
+        k = k + 1
+    }
+    out
+}
+pub fn char_count(s: str) -> u64 {
+    let k: u64 = 0
+    for _ in s.chars() { k = k + 1 }
+    k
+}
+
+/// Compiles a pattern someone typed, or that is built in.
+pub fn rx(pattern: str) -> regex.Matcher fails { Oops } {
+    regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { why, .. } => fail oops("bad pattern \"$pattern\": $why")
+    }
+}
+/// Whether `m` matches at the very start of `s`.
+pub fn rx_start(m: regex.Matcher, s: str) -> bool {
+    let .Some(c) = m.captures(s) else { return false }
+    let .Some(at) = c.get(0) else { return false }
+    at.lo == 0
+}
+pub fn rx_in(m: regex.Matcher, s: str) -> bool { m.captures(s) is .Some(_) }
+/// Group `i` of a match as text, or `""`.
+pub fn rx_group(c: regex.Captures, s: str, i: u64) -> str {
+    let .Some(at) = c.get(i) else { return "" }
+    cut(s, at.lo, at.hi)
+}
+/// Group 1 of the first match in `s`, or `""`.
+pub fn rx_first(pattern: str, s: str) -> str {
+    let m = rx(pattern) catch { Oops { .. } => return "" }
+    let .Some(c) = m.captures(s) else { return "" }
+    rx_group(c, s, 1)
+}
+
+/// Whether byte `c` can be part of a name.
+pub fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 128 }
+
+/// `x` with `digits` decimals.
+pub fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, digits) }
+
+/// `s` padded with `fill` to `width` characters.
+pub fn pad(s: str, width: u64, left: bool, fill: str) -> str {
+    let n = char_count(s)
+    if n >= width { return s.clone() }
+    let gap = fill.repeat(width - n)
+    if left { "$s$gap" } else { "$gap$s" }
+}
+
+/// `1024`-style units: `12.34MiB`.
+pub fn bytes_text(n: f64) -> str { unit_text(n, 1024.0, 2, "B") }
+
+/// A number shortened with k, M, G... `digits` decimals.
+pub fn unit_text(n: f64, factor: f64, digits: u64, tail: str) -> str {
+    let names = ["", "k", "M", "G", "T", "P", "E", "Z", "Y"]
+    let i: u64 = 0
+    let x = n
+    while x >= factor && i < 8 {
+        x = x / factor
+        i = i + 1
+    }
+    let unit = if factor == 1024.0 && i == 1 { "Ki" } else if factor == 1024.0 && i > 1 { "${names[i]}i" } else { names[i].clone() }
+    "${if digits == 0 { fixed(x.trunc(), 0) } else { fixed(x, digits) }}$unit$tail"
+}
+
+/// Seconds as `1:02:03`, `2:03` or `3`, joined by `sep`.
+pub fn span_text(secs: f64, sep: str) -> str {
+    let t = secs.to_u64()
+    let h = t / 3600
+    let m = t / 60 % 60
+    let s = t % 60
+    if h > 0 { "$h$sep${two(m)}$sep${two(s)}" } else if m > 0 { "$m$sep${two(s)}" } else { "$s" }
+}
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `s` for cmd.exe, always in quotes: inside them only `%` and `"` still mean something. A program
+/// reads `""` as a quote, and backslashes before a quote come in pairs.
+pub fn cmd_quote(s: str) -> str {
+    let out: str = "\""
+    let slashes: u64 = 0
+    for c in chars(s) {
+        if c == '\\' { slashes = slashes + 1; out.push("\\"); continue }
+        if c == '"' { for _ in 0..slashes { out.push("\\") }; out.push("\"\"") }
+        // An empty piece of a variable that always exists keeps `%NAME%` from being filled in.
+        else if c == '%' { out.push("%%cd:~,%") }
+        else if c == 10 || c == 13 { out.push(" ") }
+        else { out.push(std.text.from_scalar(c)) }
+        slashes = 0
+    }
+    for _ in 0..slashes { out.push("\\") }
+    "$out\""
+}
+
+/// `s` in quotes for a shell, when it needs them.
+pub fn shell_quote(s: str) -> str {
+    if on_windows() { return cmd_quote(s) }
+    let plain = s.len() > 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if !(std.text.is_ascii_alnum(c) || "_@%+=:,./-".contains(std.text.from_scalar(c.to_u32()))) { plain = false }
+    }
+    if plain { s.clone() } else { "'${s.replace("'", "'\"'\"'")}'" }
+}
+
+pub fn html_text(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// A date and time as text, with strftime's letters.
+pub fn date_text(secs: i64, fmt: str) -> str {
+    let day = floor_div(secs, 86400)
+    let left = floor_mod(secs, 86400)
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return "" }
+    let d = std.time.civil_from_days(day)
+    let h = (left / 3600).to_u64()
+    let mi = (left / 60 % 60).to_u64()
+    let s = (left % 60).to_u64()
+    let y = d.year.to_i64()
+    let mo = d.month.to_u64()
+    let dd = d.day.to_u64()
+    let jan1 = std.time.days_from_civil(std.time.Date { year: d.year, month: 1, day: 1 })
+    let yday = (day - jan1).to_u64()
+    let wday = floor_mod(day + 4, 7).to_u64()
+    let names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let h12 = if h % 12 == 0 { 12u64 } else { h % 12 }
+    let out: str = ""
+    let cs = chars(fmt)
+    let i: u64 = 0
+    while i < cs.len() {
+        if cs[i] != 37 || i + 1 >= cs.len() {
+            std.text.push_scalar(mut out, cs[i])
+            i = i + 1
+            continue
+        }
+        let c = std.text.from_scalar(cs[i + 1])
+        i = i + 2
+        // %-d and friends: no padding.
+        let bare_num = false
+        if c == "-" && i < cs.len() {
+            c = std.text.from_scalar(cs[i])
+            i = i + 1
+            bare_num = true
+        }
+        let iso = iso_week(day)
+        let piece: str = match c {
+            "Y" => "$y", "m" => two(mo), "d" => two(dd), "H" => two(h), "M" => two(mi), "S" => two(s)
+            "y" => two(floor_mod(y, 100).to_u64()), "C" => two((y / 100).to_u64())
+            "I" => two(h12), "p" => if h < 12 { "AM" } else { "PM" }, "P" => if h < 12 { "am" } else { "pm" }
+            "j" => pad("${yday + 1}", 3, false, "0")
+            "e" => pad("$dd", 2, false, " "), "k" => pad("$h", 2, false, " "), "l" => pad("$h12", 2, false, " ")
+            "a" => cut(names[wday], 0, 3), "A" => names[wday].clone()
+            "b" | "h" => std.time.month_short(d.month), "B" => std.time.month_long(d.month)
+            "u" => "${if wday == 0 { 7u64 } else { wday }}", "w" => "$wday"
+            "U" => two((yday + 7 - wday) / 7), "W" => two((yday + 7 - (wday + 6) % 7) / 7)
+            "V" => two(iso.1.to_u64()), "G" => "${iso.0}", "g" => two(floor_mod(iso.0, 100).to_u64())
+            "s" => "$secs", "f" => "000000", "z" => "+0000", "Z" => "UTC"
+            "F" => "$y-${two(mo)}-${two(dd)}", "D" | "x" => "${two(mo)}/${two(dd)}/${two(floor_mod(y, 100).to_u64())}"
+            "T" | "X" => "${two(h)}:${two(mi)}:${two(s)}", "R" => "${two(h)}:${two(mi)}"
+            "r" => "${two(h12)}:${two(mi)}:${two(s)} ${if h < 12 { "AM" } else { "PM" }}"
+            "c" => "${cut(names[wday], 0, 3)} ${std.time.month_short(d.month)} ${pad("$dd", 2, false, " ")} ${two(h)}:${two(mi)}:${two(s)} $y"
+            "n" => "\n", "t" => "\t", "%" => "%"
+            _ => "%$c"
+        }
+        if bare_num {
+            while piece.len() > 1 && (piece.starts_with("0") || piece.starts_with(" ")) { piece = cut(piece, 1, piece.len()) }
+        }
+        out.push(piece)
+    }
+    out
+}
+
+/// ISO year and week of a day number.
+priv fn iso_week(day: i64) -> (i64, i64) {
+    // The Thursday of the same week decides the year.
+    let thursday = day - floor_mod(day + 3, 7) + 3
+    let y = std.time.civil_from_days(thursday).year
+    let first = std.time.days_from_civil(std.time.Date { year: y, month: 1, day: 1 })
+    (y.to_i64(), (thursday - first) / 7 + 1)
+}
+
+/// `YYYYMMDD` as seconds since 1970.
+pub fn day_secs(s: str) -> Option<i64> {
+    if s.len() != 8 || !(digits(s) is .Some(_)) { return .None }
+    let d = std.time.parse_date("${cut(s, 0, 4)}-${cut(s, 4, 6)}-${cut(s, 6, 8)}") catch { _ => return .None }
+    .Some(std.time.days_from_civil(d) * 86400)
+}
+
+/// One character of a file name being built; `stand_in` marks a replaced one.
+priv struct Glyph { c: u32, stand_in: bool }
+
+priv const ACCENTS: str = "ÂÃÄÀÁÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖŐØŒÙÚÛÜŰÝÞßàáâãäåæçèéêëìíîïðñòóôõöőøœùúûüűýþÿ"
+priv const PLAIN: str = "A A A A A A AE C E E E E I I I I D N O O O O O O O OE U U U U U Y TH ss a a a a a a ae c e e e e i i i i o n o o o o o o o oe u u u u u y th y"
+
+/// Makes a value safe inside a file name. Forbidden characters become look-alikes, or `_` when
+/// `restrict` asks for plain ASCII without spaces.
+pub fn safe_part(s: str, restrict: bool) -> str {
+    if s == "" { return "" }
+    let cs = chars(if restrict { ligatures(s) } else { s.clone() })
+    let accents = if restrict { chars(ACCENTS) } else { [] }
+    let plain = PLAIN.split(" ")
+    let out: Vec<Glyph> = []
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if restrict && c >= 65281 && c <= 65374 { c = c - 65248 }
+        if restrict && c == 12288 { c = 32 }
+        // A time such as 12:30.
+        if c == ':' && i > 0 && i + 1 < cs.len() && is_digit32(cs[i - 1]) && is_digit32(cs[i + 1]) { c = '_' }
+        if restrict && c > 127 {
+            let hit: Option<u64> = .None
+            for k in 0..accents.len() { if accents[k] == c { hit = .Some(k) } }
+            if hit is .Some(k) {
+                for p in chars(plain[k]) { out.push(Glyph { c: p, stand_in: false }) }
+                continue
+            }
+        }
+        if !restrict && c == 10 { out.push(Glyph { c: 32, stand_in: true }); continue }
+        let bad = c == '"' || c == '*' || c == ':' || c == '<' || c == '>' || c == '?' || c == '|' || c == '/' || c == '\\'
+        if !restrict && bad {
+            out.push(Glyph { c: if c == '/' { 10744 } else if c == '\\' { 10745 } else { c + 65248 }, stand_in: false })
+            continue
+        }
+        if c == '?' || c < 32 || c == 127 || c == '"' { continue }
+        if c == ':' {
+            out.push(Glyph { c: '_', stand_in: true })
+            out.push(Glyph { c: '-', stand_in: true })
+            continue
+        }
+        if bad { out.push(Glyph { c: '_', stand_in: true }); continue }
+        if restrict {
+            let mark = (c >= 768 && c <= 879) || (c >= 128 && c < 160) || (c >= 8400 && c <= 8447) || (c >= 8203 && c <= 8207) || (c >= 65024 && c <= 65039)
+            if mark { continue }
+            if c > 127 || c == 32 || "!&'()[]{}$;`^,#".contains(std.text.from_scalar(c)) { out.push(Glyph { c: '_', stand_in: true }); continue }
+        }
+        out.push(Glyph { c, stand_in: false })
+    }
+    let kept: Vec<Glyph> = []
+    for g in out {
+        if g.stand_in && kept.len() > 0 && kept[kept.len() - 1].stand_in && kept[kept.len() - 1].c == g.c { continue }
+        kept.push(Glyph { c: g.c, stand_in: g.stand_in })
+    }
+    let from: u64 = 0
+    let to = kept.len()
+    if to > 0 && kept[0].stand_in { while from < to && loose(kept[from]) { from = from + 1 } }
+    if to > from && kept[to - 1].stand_in { while to > from && loose(kept[to - 1]) { to = to - 1 } }
+    let t: str = ""
+    for i in from..to { std.text.push_scalar(mut t, kept[i].c) }
+    if t == "" { "_" } else { t }
+}
+priv fn ligatures(s: str) -> str {
+    s.replace("ﬀ", "ff").replace("ﬁ", "fi").replace("ﬂ", "fl").replace("ﬃ", "ffi").replace("ﬄ", "ffl")
+}
+priv fn loose(g: Glyph) -> bool { g.stand_in || g.c == ' ' || g.c == '_' || g.c == '-' }
+priv fn is_digit32(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// Division and remainder that round down, so dates before 1970 work.
+pub fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+pub fn floor_mod(a: i64, b: i64) -> i64 { if a % b < 0 { a % b + b } else { a % b } }

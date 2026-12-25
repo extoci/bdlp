@@ -1,0 +1,259 @@
+/// Streams that are still going: recording them from now or from their start, and live chat.
+namespace bdlp
+
+/// Records an HLS stream until it ends or Ctrl-C is pressed. What's there by then is kept.
+pub fn Crew.record(c: Crew, n: Net, f: Info, first: Stream, dir: str, out: str) needs { std.sys.Host } fails { Oops } {
+    let hs = headers_of(f)
+    let file = "$dir/recording"
+    if have(file) { c.net.say("Adding to the recording from last time") }
+    let k = Keys { net: n.clone(), headers: hs.clone(), known: Map.new() }
+    let quiet = n.clone()
+    quiet.show.on = false
+    let s = Stream { segs: first.segs.clone(), ended: first.ended, target: first.target }
+    // Start near the end, as players do.
+    let next: u64 = 0
+    let plain: Vec<u64> = []
+    for x in s.segs { if !x.init { plain.push(x.seq) } }
+    if plain.len() > 0 { next = plain[if plain.len() > 3 { plain.len() - 3 } else { 0 }] }
+    let head = ""
+    let total: u64 = size_of(file)
+    let start = std.sys.Clock.now()
+    let misses: u64 = 0
+    c.net.say("Recording. Press Ctrl-C to stop; what was recorded so far is kept")
+    let r: Result<u8, Oops> = try {
+        loop {
+            let want: Vec<Segment> = []
+            for x in s.segs {
+                if x.init { if x.url != head { head = x.url.clone(); if total == 0 { want.push(x.clone()) } } }
+                else if x.seq >= next { want.push(x.clone()); next = x.seq + 1 }
+            }
+            if want.len() > 0 {
+                let jobs = to_jobs(want, "$dir/live${want[want.len() - 1].seq}")
+                quiet.download(jobs, hs.view_of(), "live")?
+                append_pieces(mut k, want, jobs, file, false)?
+                misses = 0
+                total = size_of(file)
+                let ms = std.num.max((std.sys.Clock.now() - start) / 1_000_000, 1)
+                n.progress(Standing { label: "live ${clock(ms / 1000)}", now: total, total: 0, rate: total * 1000 / ms, secs: ms / 1000, piece: 0, pieces: 1, state: "downloading" })
+            } else { misses = misses + 1 }
+            if s.ended || misses > 30 { break }
+            wait_for((s.target / 2.0).max(1.0))?
+            // A playlist that can't be read now may be back in a moment.
+            let again: Result<Stream, Oops> = try { c.stream(quiet, f)? }
+            match again {
+                .Ok(p) => { s = p }
+                .Err(e) => { if e.stop { fail e }; misses = misses + 3; n.debug(e.msg) }
+            }
+        }
+        0u8
+    }
+    n.progress_end()
+    if r is .Err(e) { if !e.stop || size_of(file) == 0 { fail e }; c.net.say("Stopped recording") }
+    if size_of(file) == 0 { fail oops("nothing was recorded") }
+    put_over(file, out)?
+    std.sys.Fs.remove_tree(dir) catch { e => fail disk(e) }
+}
+
+/// One format of a stream being fetched from its beginning.
+priv struct Rail { f: Info, out: str, next: u64, last: u64 = 0, total: u64 = 0, begun: bool = false, idle: u64 = 0, done: bool = false }
+
+/// Downloads formats from the start of a stream, side by side, until the stream ends. `outs` are
+/// their files. YouTube numbers the pieces: `&sq=0` is the first.
+pub fn Crew.from_start(mut c: Crew, i: Info, fs: Vec<Info>, outs: Vec<str>) needs { std.sys.Host } fails { Oops } {
+    let quiet = c.net.clone()
+    quiet.show.on = false
+    // A missing piece is normal at the live edge; don't insist for long.
+    quiet.piece_tries = quiet.piece_tries.min(3.0)
+    let rails: Vec<Rail> = []
+    for k in 0..fs.len() {
+        let r = Rail { f: fs[k].clone(), out: outs[k].clone(), next: 0 }
+        let dir = "${r.out}.bdlp"
+        work_dir(dir, "${i.str("webpage_url")} ${r.f.str("format_id")} from the start\n", c.o.has("no_continue"))?
+        // `done` holds the number of the next piece and the file's size at that point.
+        let mark = std.sys.Fs.read_text("$dir/done") catch { _ => "" }
+        let p = mark.trim().split(" ")
+        if p.len() == 2 && digits(p[0]) is .Some(at) && digits(p[1]) is .Some(size) && size_of("$dir/stream") >= size {
+            let w = std.sys.Fs.open("$dir/stream", .Append) catch { e => fail disk(e) }
+            defer std.sys.Fs.close_quiet(move w)
+            std.sys.Fs.truncate(w, size) catch { e => fail disk(e) }
+            r.next = at
+            r.begun = true
+            r.total = size
+        } else if have("$dir/stream") { std.sys.Fs.remove("$dir/stream") catch { e => fail disk(e) } }
+        rails.push(r)
+    }
+    let live = i.str("live_status") == "is_live"
+    if live { c.net.say("Recording from the start. Press Ctrl-C to stop; what was recorded so far is kept") }
+    let looked = std.sys.Clock.now()
+    let start = looked
+    let first_total: u64 = 0
+    for r in rails { first_total = first_total + r.total }
+    let k = Keys { net: quiet.clone(), headers: [], known: Map.new() }
+    let r: Result<u8, Oops> = try {
+        loop {
+            let worst: u64 = 0
+            let all_done = true
+            let busy = false
+            for x in 0..rails.len() {
+                if rails[x].done { continue }
+                let hs = headers_of(rails[x].f)
+                let base = rails[x].f.str("url")
+                let dir = "${rails[x].out}.bdlp"
+                let last: Option<u64> = .None
+                let got: Result<Reply, Oops> = try { quiet.ask(base, hs.view_of(), .None, "head\n")? }
+                match got {
+                    .Ok(a) => { last = digits(a.header("X-Head-Seqnum")) }
+                    .Err(e) => { if e.stop { fail e } }
+                }
+                if last is .None { rails[x].idle = rails[x].idle + 2 } else {
+                    let end = last ?? 0
+                    rails[x].last = end
+                    if !rails[x].begun {
+                        rails[x].begun = true
+                        // YouTube keeps the last five days.
+                        let span = rails[x].f.int("target_duration")
+                        let most = 432000 / std.num.max(span, 1)
+                        if end > most { rails[x].next = end - most; c.net.warn("the stream is older than YouTube keeps; starting ${span_text(432000.0, ":")} back") }
+                    }
+                    if rails[x].next > end { rails[x].idle = rails[x].idle + 1 } else {
+                        let to = std.num.min(end + 1, rails[x].next + quiet.parallel * 4)
+                        let jobs: Vec<Job> = []
+                        for sq in rails[x].next..to { jobs.push(Job { url: with_param(base, "sq", "$sq"), path: "$dir/sq$sq", spare: true }) }
+                        let ok: Result<u8, Oops> = try { quiet.download(jobs, hs.view_of(), "live")?; 0u8 }
+                        if ok is .Err(e) { if !e.stale { fail e }; rails[x].idle = rails[x].idle + 20 } else {
+                            append_pieces(mut k, [], jobs, "$dir/stream", false)?
+                            rails[x].next = to
+                            rails[x].idle = 0
+                            rails[x].total = size_of("$dir/stream")
+                            std.sys.Fs.write("$dir/done", std.bytes.of_str("$to ${rails[x].total}")) catch { e => fail disk(e) }
+                            if to <= end { busy = true }
+                        }
+                    }
+                }
+                if !live && rails[x].next > rails[x].last && rails[x].last > 0 { rails[x].done = true }
+                worst = std.num.max(worst, rails[x].idle)
+                if !rails[x].done { all_done = false }
+            }
+            let now: u64 = 0
+            let pieces: u64 = 0
+            let at: u64 = 0
+            for z in rails { now = now + z.total; pieces = pieces + z.last + 1; at = at + z.next }
+            let ms = std.num.max((std.sys.Clock.now() - start) / 1_000_000, 1)
+            c.net.progress(Standing { label: "from the start", now, total: 0, rate: now.saturating_sub(first_total) * 1000 / ms, secs: ms / 1000, piece: at, pieces: std.num.max(pieces, 1), state: "downloading" })
+            if all_done { break }
+            // Links last a few hours; and when nothing comes, the stream may be over.
+            let age = (std.sys.Clock.now() - looked).to_f64() / 1.0e9
+            if age > 18000.0 || (worst > 5 && age > 5.0) {
+                looked = std.sys.Clock.now()
+                let fresh: Result<Found, Oops> = try { c.tube.video(i.str("webpage_url"), i.str("id"))? }
+                match fresh {
+                    .Err(e) => { if e.stop { fail e }; c.net.debug(e.msg) }
+                    .Ok(v) => {
+                        let over = v.info.str("live_status") != "is_live"
+                        for x in 0..rails.len() {
+                            for g in all_at(v.info.value(), "formats.*") { if jstr(g, "format_id") == rails[x].f.str("format_id") { rails[x].f = Info.from(g) } }
+                            if over && rails[x].next > rails[x].last { rails[x].done = true }
+                        }
+                    }
+                }
+                if worst > 30 { c.net.warn("nothing new for a while; taking the stream as over"); break }
+            }
+            if !busy { wait_for(5.0)? }
+        }
+        0u8
+    }
+    c.net.progress_end()
+    if r is .Err(e) {
+        for x in rails { if !e.stop || size_of("${x.out}.bdlp/stream") == 0 { fail e } }
+        c.net.say("Stopped recording")
+    }
+    for x in rails {
+        if size_of("${x.out}.bdlp/stream") == 0 { fail oops("nothing came of format ${x.f.str("format_id")}") }
+        put_over("${x.out}.bdlp/stream", x.out)?
+        std.sys.Fs.remove_tree("${x.out}.bdlp") catch { e => fail disk(e) }
+    }
+}
+
+/// When a chat message was sent, in milliseconds.
+priv fn sent_at(action: std.json.Value) -> Option<u64> {
+    let item = first_at(action, "addChatItemAction.item addLiveChatTickerItemAction.item addBannerToLiveChatCommand.bannerRenderer") ?? return .None
+    for v in all_at(item, "*") {
+        let inner = first_at(v, "showItemEndpoint.showLiveChatItemEndpoint.renderer contents")
+        let from: Vec<std.json.Value> = if inner is .Some(x) { all_at(x, "*") } else { [v.clone()] }
+        for m in from { if digits(jstr(m, "timestampUsec")) is .Some(t) { return .Some(t / 1000) } }
+    }
+    .None
+}
+
+/// Saves live chat, one JSON action per line. For a stream that's over, all of it at once;
+/// else until it ends.
+pub fn Crew.chat(c: Crew, f: Info, out: str) needs { std.sys.Host } fails { Oops } {
+    let t = c.tube.clone()
+    let .Some(web) = client("web") else { return }
+    let live = f.str("protocol") == "youtube_live_chat"
+    let html = t.page(f.str("url"), web)?
+    let data = object_after(html, "ytInitialData") ?? .Null
+    let cfg = settings(html)
+    let next = str_at(data, "contents.twoColumnWatchNextResults.conversationBar.liveChatRenderer.continuations.0.reloadContinuationData.continuation")
+    if next == "" { fail oops("the page has no chat") }
+    let who = Badge {}
+    t.learn(mut who, cfg)
+    let w = std.sys.Fs.open(out, .Truncate) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move w)
+    if live { c.net.say("Saving live chat until the stream ends. Press Ctrl-C to stop") }
+    let begun = now_secs() * 1000
+    let offset: u64 = 0
+    let clicks = ""
+    let page: u64 = 0
+    let lines: u64 = 0
+    let r: Result<u8, Oops> = try {
+        while next != "" {
+            page = page + 1
+            let v: std.json.Value = .Null
+            if page == 1 {
+                let first = t.page("https://www.youtube.com/live_chat${if live { "" } else { "_replay" }}?continuation=$next", web)?
+                v = object_after(first, "ytInitialData") ?? .Null
+            } else {
+                let ask = Info.new()
+                ask.put("continuation", vstr(next))
+                let p = Info.new()
+                p.put("playerOffsetMs", vstr("${offset.saturating_sub(5000)}"))
+                ask.put("currentPlayerState", p.value())
+                if clicks != "" { let q = Info.new(); q.put("clickTrackingParams", vstr(clicks)); ask.put("clickTracking", q.value()) }
+                v = t.call(if live { "live_chat/get_live_chat" } else { "live_chat/get_live_chat_replay" }, ask, web, cfg, who, "")?
+            }
+            let chat = first_at(v, "continuationContents.liveChatContinuation") ?? .Null
+            next = ""
+            if page == 1 && !live {
+                // The second view is the unfiltered one.
+                let whole = first_at(chat, "header.liveChatHeaderRenderer.viewSelector.sortFilterSubMenuRenderer.subMenuItems.1.continuation.reloadContinuationData")
+                if whole is .Some(x) && jstr(x, "continuation") != "" { next = jstr(x, "continuation"); clicks = jstr(x, "trackingParams"); continue }
+            }
+            let text: str = ""
+            let moved = false
+            for a in all_at(chat, "actions.*") {
+                if live {
+                    if sent_at(a) is .Some(ms) && ms.to_i64() > begun { offset = ms - begun.to_u64() }
+                    let o = Info.new()
+                    let inner = Info.new()
+                    inner.put("actions", vlist([a.clone()]))
+                    o.put("replayChatItemAction", inner.value())
+                    o.put("videoOffsetTimeMsec", vstr("$offset"))
+                    o.put("isLive", vbool(true))
+                    text.push("${json_text(o.value(), false, 0)}\n")
+                } else {
+                    if digits(jstr(a, "replayChatItemAction.videoOffsetTimeMsec")) is .Some(ms) { offset = ms; moved = true }
+                    text.push("${json_text(a, false, 0)}\n")
+                }
+                lines = lines + 1
+            }
+            std.sys.Fs.write_all(w, text) catch { e => fail disk(e) }
+            let more = first_at(chat, if live { "continuations.0.invalidationContinuationData continuations.0.timedContinuationData" } else { "continuations.0.liveChatReplayContinuationData" })
+            if more is .Some(m) && (live || moved) { next = jstr(m, "continuation"); clicks = jstr(m, "clickTrackingParams"); if live { wait_for(jnum(m, "timeoutMs").to_f64() / 1000.0)? } }
+            c.net.progress(Standing { label: "chat: $lines messages, up to ${clock(offset / 1000)}", now: lines, total: 0, rate: 0, secs: 0, piece: 0, pieces: 1, state: "downloading" })
+        }
+        0u8
+    }
+    c.net.progress_end()
+    if r is .Err(e) { if !(e.stop && live && lines > 0) { fail e } }
+}

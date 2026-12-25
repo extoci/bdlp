@@ -1,0 +1,519 @@
+/// HTTP through the system `curl`. Blood's own TLS is unaudited pre-alpha, and this program
+/// carries login cookies, so it uses the TLS stack your system already maintains.
+///
+/// Requests go in a config file inside a private (0700) temp folder and cookies go through
+/// stdin, so neither shows up in `ps` and decrypted cookies are never written to disk.
+/// curl does the cookie matching (domain, path, secure), including across redirects.
+namespace bdlp
+
+pub const UA: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+
+/// How progress is shown.
+pub struct Show {
+    on: bool = false, newline: bool = false, title: bool = false,
+    /// Seconds between updates.
+    delta: f64 = 0.0,
+    template: str = "", title_template: str = "",
+    /// The video being downloaded, for templates.
+    info: Info,
+}
+
+pub struct Net {
+    tmp: str,
+    jar: str = "",
+    quiet: bool = false,
+    /// curl settings for every request: proxy, certificates and so on.
+    conf: str = "",
+    /// Headers the person asked for.
+    headers: Vec<str> = [],
+    timeout: u64 = 20,
+    parallel: u64 = 4,
+    /// Tries per file, per piece and per page.
+    tries: f64 = 10.0, piece_tries: f64 = 10.0, page_tries: f64 = 3.0,
+    /// Bytes per second: the most allowed, and the least before asking for a fresh link.
+    rate: u64 = 0, slowest: u64 = 0,
+    /// Seconds between page requests, and the pauses between tries by kind.
+    pause: f64 = 0.0, pauses: Vec<(str, str)> = [],
+    strict: bool = false,
+    warnings: bool = true, verbose: bool = false, traffic: bool = false, dump: bool = false, keep_pages: bool = false,
+    show: Show,
+}
+
+pub struct Reply { status: u64, url: str, kind: str, head: str, body: Vec<u8> }
+
+pub fn Reply.text(r: Reply) -> str { std.text.from_utf8_lossy(r.body.view_of()) }
+
+pub fn Reply.json(r: Reply) -> std.json.Value fails { Oops } {
+    std.json.Value.parse_bytes(r.body.view_of()) catch { _ => fail oops("${host(r.url)} sent something that isn't JSON") }
+}
+/// A response header, or `""`.
+pub fn Reply.header(r: Reply, name: str) -> str {
+    let found = ""
+    for line in r.head.split("\n") {
+        let .Some(at) = line.find_sub_in(0, line.len(), ":") else { continue }
+        if std.text.eq_ignore_ascii_case(cut(line, 0, at), name) { found = cut(line, at + 1, line.len()).trim() }
+    }
+    found
+}
+
+/// Opens a private scratch folder. Creating it fails if the name exists, so nobody can plant one.
+pub fn Net.open(quiet: bool) -> Net needs { std.sys.Host } fails { Oops } {
+    let base = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? slashed(std.sys.temp_dir())
+    // Only in the folder that belongs to this person alone.
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(_) { sweep(base) }
+    let tmp = "$base/bdlp-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.create_dir_mode(tmp, 448) catch { e => fail oops("can't create a temp folder: $e") }
+    Net { tmp, quiet, show: Show { info: Info.new() } }
+}
+
+/// Removes the scratch folders of runs that were killed. Only Linux says simply who's still alive.
+priv fn sweep(base: str) needs { std.sys.Host } {
+    if !(std.sys.Fs.exists("/proc/self") ?? false) { return }
+    for e in std.sys.Fs.list(base) ?? [] {
+        let f = e.name.split("-")
+        if e.kind != std.sys.FileKind.Dir || f.len() != 3 || f[0] != "bdlp" || f[2].len() < 19 || digits(cut(f[2], 0, 10)) is .None { continue }
+        let .Some(pid) = digits(f[1]) else { continue }
+        if std.sys.Fs.exists("/proc/$pid") ?? true { continue }
+        std.sys.Fs.remove_tree("$base/${e.name}") catch { std.sys.IoError { .. } => () }
+    }
+}
+
+pub fn Net.close(n: Net) needs { std.sys.Host } {
+    std.sys.Fs.remove_tree(n.tmp) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn Net.warn(n: Net, msg: str) needs { std.sys.Host } { if n.warnings { std.sys.Stdio.eprintln("warning: $msg") } }
+pub fn Net.debug(n: Net, msg: str) needs { std.sys.Host } { if n.verbose { std.sys.Stdio.eprintln("[debug] $msg") } }
+/// What bdlp is doing, unless it should be quiet.
+pub fn Net.say(n: Net, msg: str) needs { std.sys.Host } { if !n.quiet { std.sys.Stdio.eprintln(msg) } }
+
+pub fn nap(secs: f64) needs { std.sys.Host } {
+    if secs > 0.0 { std.sys.Clock.sleep(std.time.Duration { ns: (secs * 1.0e9).to_i64() }) }
+}
+pub fn now_secs() -> i64 needs { std.sys.Host } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Seconds to wait before try number `k` (from 1): `5`, `linear=1:10:2` or `exp=1:20:2`.
+pub fn Net.pause_for(n: Net, kind: str, k: u64, usual: f64) -> f64 {
+    for p in n.pauses {
+        if p.0 != kind { continue }
+        let f = p.1.split("=")
+        let nums = f[f.len() - 1].split(":")
+        let lo = number(nums[0]) ?? 0.0
+        if f.len() == 1 { return lo }
+        let hi = if nums.len() > 1 { number(nums[1]) ?? 1.0e9 } else { 1.0e9 }
+        let step = if nums.len() > 2 { number(nums[2]) ?? 1.0 } else if f[0] == "exp" { 2.0 } else { 1.0 }
+        let x = if f[0] == "exp" { lo * step.pow((k - 1).to_f64()) } else { lo + step * (k - 1).to_f64() }
+        return x.min(hi)
+    }
+    usual
+}
+
+/// One `key = "value"` curl config line. Control bytes are dropped so remote text can't add lines.
+pub fn conf(mut out: str, key: str, value: str) {
+    let clean = std.bytes.Bytes.with_capacity(value.len())
+    let b: [u8] = value
+    for i in 0..b.len() {
+        if b[i] == 34 || b[i] == 92 { clean.push_byte(92) }
+        if b[i] >= 32 { clean.push_byte(b[i]) }
+    }
+    out.push("$key = \"${std.text.from_utf8_lossy(clean.view_of())}")
+    out.push("\"\n")
+}
+
+priv fn common(n: Net, mut out: str, url: str, headers: [str], file: bool) {
+    conf(mut out, "url", url)
+    conf(mut out, "connect-timeout", "${n.timeout}")
+    conf(mut out, "speed-limit", "${if file && n.slowest > 0 { std.num.max(n.slowest / n.parallel, 1) } else { 1u64 }}")
+    conf(mut out, "speed-time", "${if file && n.slowest > 0 { 5u64 } else { std.num.max(n.timeout, 30) }}")
+    out.push("location\ngloboff\nsilent\n")
+    out.push(n.conf)
+    if !n.conf.contains("proto = ") { conf(mut out, "proto", "=http,https") }
+    if n.jar.len() > 0 { conf(mut out, "cookie", "-") }
+    let has_ua = false
+    for h in headers {
+        if std.text.ascii_lower_str(h).starts_with("user-agent:") { has_ua = true }
+        conf(mut out, "header", h)
+    }
+    for h in n.headers {
+        if std.text.ascii_lower_str(h).starts_with("user-agent:") { if has_ua { continue }; has_ua = true }
+        conf(mut out, "header", h)
+    }
+    if !has_ua { conf(mut out, "user-agent", UA) }
+}
+
+priv fn spawn(n: Net, config: str) -> std.sys.PipeChild needs { std.sys.Host } fails { Oops } {
+    let path = "${n.tmp}/curl.conf"
+    std.sys.Fs.write(path, std.bytes.of_str(config)) catch { e => fail oops("can't write $path: $e") }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, path)
+    let child = std.sys.spawn_stdin(cmd) catch { _ => fail oops("couldn't start curl. Install it: bdlp uses it for every request") }
+    if n.jar.len() > 0 {
+        // curl may finish before reading them all; its exit status says whether that mattered.
+        child.write_all(n.jar) catch { std.sys.IoError { .. } => () }
+    }
+    child.close_stdin()
+    child
+}
+
+/// Ctrl-C and friends. curl runs in its own process group, so the terminal doesn't stop it for us.
+pub fn watch() -> std.sys.SignalWatcher needs { std.sys.Host } fails { Oops } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { e => fail oops("can't watch for Ctrl-C: $e") }
+}
+
+/// Reads what a child prints, for up to 0.3 s. False once it's done.
+pub fn listen(mut child: std.sys.PipeChild, mut out: std.bytes.Bytes) -> bool needs { std.sys.Host } {
+    let got = child.read_within(mut out, 300_000_000) catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.TimedOut { 1u64 } else { 0u64 }
+    }
+    got > 0
+}
+
+pub fn stopped(w: std.sys.SignalWatcher) -> bool needs { std.sys.Host } {
+    let s = std.sys.Signals.try_recv(w) catch { std.sys.IoError { .. } => return false }
+    s is .Some(_)
+}
+
+/// Waits, but wakes up for Ctrl-C.
+pub fn wait_for(secs: f64) needs { std.sys.Host } fails { Oops } {
+    let sig = watch()?
+    defer std.sys.Signals.close(move sig) ?? ()
+    let left = secs
+    while left > 0.0 {
+        nap(left.min(0.3))
+        left = left - 0.3
+        if stopped(sig) { fail Oops { msg: "stopped", stop: true } }
+    }
+}
+
+/// One request, once, whatever the status. Fails only when there is no answer.
+pub fn Net.ask(n: Net, url: str, headers: [str], post: Option<str>, extra: str) -> Reply needs { std.sys.Host } fails { Oops } {
+    let body_path = "${n.tmp}/body"
+    let head_path = "${n.tmp}/head"
+    for p in [body_path.clone(), head_path.clone()] { std.sys.Fs.remove(p) catch { std.sys.IoError { .. } => () } }
+    let c: str = ""
+    common(n, mut c, url, headers, false)
+    conf(mut c, "output", body_path)
+    conf(mut c, "dump-header", head_path)
+    conf(mut c, "write-out", "%{http_code}\\n%{url_effective}\\n%{content_type}\\n")
+    conf(mut c, "max-filesize", "268435456")
+    c.push("compressed\n")
+    c.push(extra)
+    if post is .Some(p) {
+        // From a file: curl limits how long a config line can be.
+        let data = "${n.tmp}/post"
+        std.sys.Fs.write(data, std.bytes.of_str(p)) catch { e => fail oops("can't write $data: $e") }
+        conf(mut c, "data-binary", "@$data")
+    }
+    if n.traffic { std.sys.Stdio.eprintln("[request] ${if post is .Some(_) { "POST" } else { "GET" }} $url") }
+    let sig = watch()?
+    defer std.sys.Signals.close(move sig) ?? ()
+    let child = spawn(n, c)?
+    let printed = std.bytes.Bytes.new()
+    while listen(mut child, mut printed) {
+        if stopped(sig) {
+            std.sys.PipeChild.abort(move child)
+            fail Oops { msg: "stopped", stop: true }
+        }
+    }
+    let out = std.sys.PipeChild.close_exit(move child) catch { e => fail oops("curl failed: $e") }
+    let lines = std.text.from_utf8_lossy(printed.view_of()).split("\n")
+    let status = if lines.len() > 0 { digits(lines[0]) ?? 0 } else { 0 }
+    let code = exit_code(out)
+    let local = url.starts_with("file:") || url.starts_with("data:")
+    if code != 0 || (status == 0 && !local) { fail oops("can't reach ${host(url)}: ${curl_says(code)}") }
+    let body: Vec<u8> = if std.sys.Fs.exists(body_path) ?? false {
+        std.sys.Fs.read(body_path) catch { e => fail oops("can't read the reply: $e") }
+    } else { [] }
+    let head = std.sys.Fs.read_text(head_path) catch { _ => "" }
+    let r = Reply { status: if local { 200 } else { status }, url: lines[1].clone(), kind: std.text.ascii_lower_str(lines[2]), head, body }
+    if n.traffic { std.sys.Stdio.eprintln("[reply] ${r.status}, ${r.body.len()} bytes") }
+    if n.dump { std.sys.Stdio.eprintln(std.enc.base64_str(r.body.view_of(), .Standard)) }
+    if n.keep_pages {
+        let name = "${cut(safe_part(url, true), 0, std.num.min(safe_part(url, true).len(), 180))}.dump"
+        n.say("Saving page to $name")
+        std.sys.Fs.write(name, r.body) catch { e => fail oops("can't write $name: $e") }
+    }
+    r
+}
+
+/// Why a status is a failure, as a sentence.
+pub fn status_oops(url: str, status: u64) -> Oops {
+    let why = match status {
+        401 | 403 => " (refused; it may need a login: try -b helium or -b ardia)"
+        404 | 410 => " (not found)"
+        429 => " (too many requests; wait a while, or use your login with -b)"
+        _ => ""
+    }
+    oops("${host(url)} answered HTTP $status$why")
+}
+
+/// One request, tried again when the connection or the server fails.
+pub fn Net.fetch(n: Net, url: str, headers: [str], post: Option<str>, extra: str) -> Reply needs { std.sys.Host } fails { Oops } {
+    let r = n.persist(url, headers, post, extra)?
+    if r.status >= 400 { fail status_oops(url, r.status) }
+    r
+}
+/// The same, but refusals (4xx) come back as replies, because their text says why.
+pub fn Net.fetch_any(n: Net, url: str, headers: [str], post: Option<str>) -> Reply needs { std.sys.Host } fails { Oops } {
+    n.persist(url, headers, post, "")?
+}
+priv fn Net.persist(n: Net, url: str, headers: [str], post: Option<str>, extra: str) -> Reply needs { std.sys.Host } fails { Oops } {
+    if n.pause > 0.0 { wait_for(n.pause)? }
+    let k: u64 = 1
+    loop {
+        let got: Result<Reply, Oops> = try n.ask(url, headers, post, extra)
+        let why = match got {
+            .Ok(r) => {
+                if r.status < 500 && r.status != 408 { return r }
+                status_oops(url, r.status)
+            }
+            .Err(e) => {
+                if e.stop || e.msg.contains("no such host") || e.msg.contains("start curl") { fail e }
+                e
+            }
+        }
+        if k.to_f64() > n.page_tries { fail why }
+        n.debug("${why.msg}; trying again ($k)")
+        wait_for(n.pause_for("extractor", k, k.to_f64()))?
+        k = k + 1
+    }
+}
+
+pub fn Net.get(n: Net, url: str, headers: [str]) -> Reply needs { std.sys.Host } fails { Oops } {
+    n.fetch(url, headers, .None, "")?
+}
+
+pub fn exit_code(e: std.sys.Exit) -> u64 {
+    match e { .Code { code } => code.to_u64(), _ => 255 }
+}
+
+priv fn curl_says(code: u64) -> str {
+    match code {
+        1 => "that kind of address isn't allowed"
+        5 => "no such proxy"
+        6 => "no such host (or no internet)"
+        7 => "connection refused"
+        28 => "timed out"
+        35 | 60 => "TLS problem"
+        47 => "too many redirects"
+        63 => "the page is too big to be a page"
+        97 => "the proxy refused"
+        255 => "curl was stopped"
+        _ => "curl error $code"
+    }
+}
+
+/// One file to download. `len` is its exact size when known. `from` is where it starts in the
+/// remote file when `ranged`. A `spare` one may be missing.
+pub struct Job {
+    url: str, path: str, from: u64 = 0, len: u64 = 0, ranged: bool = false, spare: bool = false,
+    /// Writes to `path` right away instead of to a temporary name.
+    direct: bool = false,
+}
+pub fn Job.tmp(j: Job) -> str { if j.direct { j.path.clone() } else { "${j.path}.tmp" } }
+priv fn Job.done(j: Job) -> bool needs { std.sys.Host } { (std.sys.Fs.exists(j.path) ?? false) && (!j.direct || (j.len > 0 && size_of(j.path) == j.len)) }
+
+pub fn size_of(path: str) -> u64 needs { std.sys.Host } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
+/// Moves what an interrupted ranged job already has from `.tmp` to `.head`, and returns how much
+/// that is, so only the rest is requested. curl can't resume inside a range by itself.
+priv fn keep_head(j: Job) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    let tmp = "${j.path}.tmp"
+    let head = "${j.path}.head"
+    if size_of(tmp) > 0 && !std.sys.Fs.exists(head)? { std.sys.Fs.rename(tmp, head)? }
+    else if size_of(tmp) > 0 {
+        let data = std.sys.Fs.read(tmp)?
+        let w = std.sys.Fs.open(head, .Append)?
+        defer std.sys.Fs.close_quiet(move w)
+        std.sys.Fs.write_all(w, data.view_of())?
+    }
+    if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+    if size_of(head) >= j.len && std.sys.Fs.exists(head)? {
+        // Too long can only mean a crash halfway through this very function.
+        std.sys.Fs.remove(head)?
+    }
+    size_of(head)
+}
+
+/// Where a download stands, for the progress line.
+pub struct Standing { label: str, now: u64, total: u64, rate: u64, secs: u64, piece: u64, pieces: u64, state: str }
+
+pub fn Net.progress(n: Net, m: Standing) needs { std.sys.Host } {
+    if !n.show.on { return }
+    let eta = if m.rate > 0 && m.total > m.now { clock((m.total - m.now) / m.rate) } else { "?" }
+    let percent = if m.total > 0 { std.num.min(m.now * 1000 / m.total, 1000) } else if m.pieces > 1 { m.piece * 1000 / m.pieces } else { 0 }
+    let line = if n.show.template != "" || n.show.title_template != "" || n.show.title {
+        let p = Info.new()
+        p.text("status", m.state)
+        p.put("downloaded_bytes", vint(m.now))
+        p.count("total_bytes", m.total)
+        p.count("speed", m.rate)
+        p.put("elapsed", vint(m.secs))
+        if m.rate > 0 && m.total >= m.now { p.put("eta", vint((m.total - m.now) / m.rate)) }
+        if m.pieces > 1 { p.put("fragment_index", vint(m.piece)); p.put("fragment_count", vint(m.pieces)) }
+        p.put("_percent", vnum(percent.to_f64() / 10.0))
+        p.text("_percent_str", "${pad("${percent / 10}.${percent % 10}", 5, false, " ")}%")
+        p.text("_downloaded_bytes_str", pad(bytes_text(m.now.to_f64()), 10, false, " "))
+        p.text("_total_bytes_str", pad(if m.total > 0 { bytes_text(m.total.to_f64()) } else { "N/A" }, 10, false, " "))
+        p.text("_speed_str", pad(if m.rate > 0 { "${bytes_text(m.rate.to_f64())}/s" } else { "Unknown B/s" }, 10, false, " "))
+        p.text("_eta_str", if eta == "?" { "Unknown" } else { eta })
+        p.text("_elapsed_str", clock(m.secs))
+        let all = Info.new()
+        all.put("info", n.show.info.value())
+        all.put("progress", p.value())
+        let title = fill(if n.show.title_template != "" { n.show.title_template } else { "bdlp %(progress._percent_str)s of %(progress._total_bytes_str)s" }, all, Naming {}) catch { Oops { .. } => "" }
+        if n.show.title { std.sys.Stdio.write_err_bytes("\x1b]0;${shown(title)}\x07") ?? () }
+        if n.show.template != "" { fill(n.show.template, all, Naming {}) catch { Oops { msg, .. } => msg } } else { "" }
+    } else { "" }
+    if line == "" {
+        let done = "${percent / 10}%"
+        let speed = "${human(m.rate)}/s"
+        line = if m.total > 0 { "${m.label}: $done of ${human(m.total)}, $speed, $eta left" } else if m.pieces > 1 { "${m.label}: $done, ${human(m.now)}, $speed" } else { "${m.label}: ${human(m.now)}, $speed" }
+    }
+    std.sys.Stdio.write_err_bytes(if n.show.newline { "$line\n" } else { "\r\x1b[K$line" }) ?? ()
+}
+pub fn Net.progress_end(n: Net) needs { std.sys.Host } {
+    if n.show.on && !n.show.newline { std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () }
+}
+
+/// Text from a website, safe to print: no control characters that could drive the terminal.
+pub fn shown(s: str) -> str {
+    let out: str = ""
+    for c in chars(s) { if (c >= 32 && c != 127 && !(c >= 128 && c < 160)) || c == 10 || c == 9 { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+/// Downloads every job, a few at a time, skipping the ones already on disk. A finished file only
+/// gets its real name once it's complete, so stopping at any point and running again resumes.
+pub fn Net.download(n: Net, jobs: Vec<Job>, headers: [str], label: str) needs { std.sys.Host } fails { Oops } {
+    let sig = watch()?
+    defer std.sys.Signals.close(move sig) ?? ()
+    let todo: Vec<u64> = []
+    let done_bytes: u64 = 0
+    let total: u64 = 0
+    let sized = true
+    for i in 0..jobs.len() {
+        total = total + jobs[i].len
+        if jobs[i].len == 0 { sized = false }
+        if jobs[i].done() { done_bytes = done_bytes + size_of(jobs[i].path) }
+        else { todo.push(i) }
+    }
+    let kind = if jobs.len() == 1 { "http" } else { "fragment" }
+    let limit = if jobs.len() == 1 { n.tries } else { n.piece_tries }
+    let start = std.sys.Clock.now()
+    let shown_at = start
+    let first_bytes = done_bytes
+    let last_error = ""
+    let refused = false
+    let slow = false
+    let round: u64 = 0
+    while todo.len() > 0 {
+        if round.to_f64() > limit {
+            let spare = !n.strict
+            for i in todo { if !jobs[i].spare { spare = false } }
+            if !spare { fail oops("$label: gave up after ${round} tries: $last_error. Run it again to resume") }
+            n.progress_end()
+            n.warn("$label: ${todo.len()} pieces are missing from the server ($last_error) and were left out")
+            for i in todo { std.sys.Fs.write(jobs[i].path, []) catch { e => fail oops("disk trouble: $e") } }
+            break
+        }
+        if round > 0 { nap(n.pause_for(kind, round, std.num.min(round, 10).to_f64() * 1.5)) }
+        round = round + 1
+        let left: Vec<u64> = []
+        let at: u64 = 0
+        while at < todo.len() {
+            let end = std.num.min(at + 64, todo.len())
+            let heads: Map<u64, u64> = Map.new()
+            let c: str = "parallel\nparallel-immediate\nparallel-max = ${n.parallel}\n"
+            let share = std.num.min(n.parallel, end - at)
+            for k in at..end {
+                let i = todo[k]
+                if k > at { c.push("next\n") }
+                common(n, mut c, jobs[i].url, headers, true)
+                conf(mut c, "output", jobs[i].tmp())
+                conf(mut c, "write-out", "$i %{exitcode} %{http_code}\\n")
+                c.push("fail\n")
+                if n.rate > 0 { conf(mut c, "limit-rate", "${std.num.max(n.rate / share, 1)}") }
+                if jobs[i].ranged {
+                    let have = keep_head(jobs[i]) catch { e => fail oops("disk trouble: $e") }
+                    heads.insert(i, have)
+                    conf(mut c, "range", "${jobs[i].from + have}-${jobs[i].from + jobs[i].len - 1}")
+                } else if jobs.len() == 1 {
+                    conf(mut c, "continue-at", "-")
+                }
+            }
+            let child = spawn(n, c)?
+            let out = std.bytes.Bytes.new()
+            loop {
+                let more = listen(mut child, mut out)
+                if stopped(sig) {
+                    std.sys.PipeChild.abort(move child)
+                    if n.show.on { std.sys.Stdio.write_err_bytes("\n") ?? () }
+                    fail Oops { msg: "stopped. Run the same command again to pick up where it left off", stop: true }
+                }
+                let t = std.sys.Clock.now()
+                if n.show.on && (t - shown_at).to_f64() >= n.show.delta * 1.0e9 {
+                    shown_at = t
+                    let now = done_bytes
+                    for k in at..end { now = now + size_of(jobs[todo[k]].tmp()) + size_of("${jobs[todo[k]].path}.head") }
+                    let ms = std.num.max((t - start) / 1_000_000, 1)
+                    n.progress(Standing { label: label.clone(), now, total: if sized { total } else { 0 }, rate: now.saturating_sub(first_bytes) * 1000 / ms, secs: ms / 1000, piece: jobs.len() - todo.len() + at, pieces: jobs.len(), state: "downloading" })
+                }
+                if !more { break }
+            }
+            let _ = std.sys.PipeChild.close_exit(move child) catch { e => fail oops("curl failed: $e") }
+
+            let ok: Set<u64> = Set.new()
+            for line in std.text.from_utf8_lossy(out.view_of()).split("\n") {
+                let f = line.split(" ")
+                if f.len() != 3 { continue }
+                let .Some(i) = digits(f[0]) else { continue }
+                if i >= jobs.len() { continue }
+                let tmp = jobs[i].tmp()
+                let code = digits(f[1]) ?? 255
+                let have = heads.get(i) ?? 0
+                let bytes = have + size_of(tmp)
+                let whole = jobs[i].len == 0 || bytes == jobs[i].len
+                if code == 0 && whole && (!jobs[i].ranged || f[2] == "206" || jobs[i].from + have == 0) {
+                    // An empty file downloads fine but curl doesn't create it.
+                    if !(std.sys.Fs.exists(tmp) ?? false) { std.sys.Fs.write(tmp, []) catch { e => fail oops("can't write $tmp: $e") } }
+                    if have > 0 {
+                        let head = "${jobs[i].path}.head"
+                        let data = std.sys.Fs.read(tmp) catch { e => fail oops("disk trouble: $e") }
+                        let w = std.sys.Fs.open(head, .Append) catch { e => fail oops("disk trouble: $e") }
+                        defer std.sys.Fs.close_quiet(move w)
+                        std.sys.Fs.write_all(w, data.view_of()) catch { e => fail oops("disk trouble: $e") }
+                        std.sys.Fs.remove(tmp) catch { e => fail oops("disk trouble: $e") }
+                        std.sys.Fs.rename(head, tmp) catch { e => fail oops("disk trouble: $e") }
+                    }
+                    if tmp != jobs[i].path { std.sys.Fs.rename(tmp, jobs[i].path) catch { e => fail oops("can't rename $tmp: $e") } }
+                    done_bytes = done_bytes + bytes
+                    ok.insert(i)
+                } else {
+                    last_error = if code == 0 { "got $bytes of ${jobs[i].len} bytes" } else if f[2] != "000" && f[2] != "200" && f[2] != "206" { "HTTP ${f[2]}" } else { curl_says(code) }
+                    if f[2] == "403" || f[2] == "410" { refused = true }
+                    if code == 28 && n.slowest > 0 { slow = true }
+                    // 33 and 416: this server can't continue the partial file, so start it over.
+                    if code == 33 || f[2] == "416" || code == 0 { std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => () } }
+                }
+            }
+            for k in at..end { if !ok.contains(todo[k]) { left.push(todo[k]) } }
+            at = end
+        }
+        // A refused link stays refused, so go back for a fresh one instead of insisting.
+        if refused { n.progress_end(); fail Oops { msg: "$label: the site refused the download link (HTTP 403)", stale: true } }
+        if slow { n.progress_end(); fail Oops { msg: "$label: slower than --throttled-rate", stale: true } }
+        // Progress resets the count: only rounds that got nowhere use up a try.
+        if left.len() < todo.len() { round = std.num.min(round, 1) }
+        todo = left
+        if last_error == "" { last_error = "curl reported nothing" }
+    }
+    let ms = std.num.max((std.sys.Clock.now() - start) / 1_000_000, 1)
+    if n.show.on && (n.show.template != "" || n.show.newline) { n.progress(Standing { label: label.clone(), now: done_bytes, total: done_bytes, rate: done_bytes.saturating_sub(first_bytes) * 1000 / ms, secs: ms / 1000, piece: jobs.len(), pieces: jobs.len(), state: "finished" }) }
+    n.progress_end()
+}

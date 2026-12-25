@@ -1,0 +1,263 @@
+/// Getting answers out of YouTube's player script, which only runs in a JavaScript engine.
+///
+/// `build.sh` puts one behind the end of the bdlp program: `js/engine.js`, compiled by Bun. Without
+/// it, bdlp asks an installed Bun, Deno or Node. The script comes from YouTube and is treated as
+/// untrusted: the built-in engine runs it in a world without files, network or programs, node runs
+/// without permission to write files or start programs, deno without any permission at all.
+namespace bdlp
+
+pub struct Runtime { name: str, path: str, args: Vec<str> }
+
+/// The environment for the built-in engine: some variables change what a program made by Bun does.
+priv fn bare_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if on_windows() { for k in ["SystemRoot", "TEMP"] { if std.sys.Env.var(k) is .Some(v) { out.push("$k=$v") } } }
+    out
+}
+
+priv fn run_quiet(path: str, args: [str], env: Option<Vec<str>>) -> Option<(u64, str, str)> needs { std.sys.Host } {
+    let cmd = std.sys.command(path)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = env.clone()
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    .Some((exit_code(r.status), r.stdout.clone(), r.stderr.clone()))
+}
+
+/// Copies a stretch of an open file to a new program file.
+priv fn copy_out(source: std.os.Fd, first: u64, stop: u64, path: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let w = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 448)?
+    defer std.sys.Fs.close_quiet(move w)
+    let at = first
+    while at < stop {
+        let n = if stop - at > 4194304 { 4194304 } else { stop - at }
+        std.sys.Fs.write_all(w, std.sys.Fs.read_exact_at(source, at, n)?.view_of())?
+        at = at + n
+    }
+}
+
+/// Unpacks the engine at the end of this program, once: programs can't be started from inside
+/// another. The last 88 bytes are its SHA-256, its length in 16 digits, and `bdlp-js1`.
+priv fn unpack(cache: str, tmp: str) -> Option<str> needs { std.sys.Host } fails { std.sys.IoError } {
+    let me = std.sys.Fs.open(std.sys.Process.self_path()?, .Read)?
+    defer std.sys.Fs.close_quiet(move me)
+    let size = std.sys.Fs.size(me)?
+    if size < 88 { return .None }
+    let tail = std.sys.Fs.read_exact_at(me, size - 88, 88)?
+    let end = std.text.from_utf8(tail) catch { std.Malformed { .. } => return .None }
+    if !end.ends_with("bdlp-js1") { return .None }
+    let hash = cut(end, 0, 64)
+    let len = digits(cut(end, 64, 80)) ?? 0
+    if len == 0 || len > size - 88 { return .None }
+    let dir = if cache != "" { cache } else { tmp }
+    std.sys.Fs.make_dir_all(dir)?
+    let exe = if on_windows() { ".exe" } else { "" }
+    let path = "$dir/js-$hash$exe"
+    if size_of(path) == len { return .Some(path) }
+    // Another bdlp may be doing the same.
+    let part = "$dir/js-${std.sys.Process.pid()}.part$exe"
+    defer { std.sys.Fs.remove(part) catch { std.sys.IoError { .. } => () } }
+    copy_out(me, size - 88 - len, size - 88, part)?
+    // Not every machine can run it, and some don't allow programs in this folder.
+    let .Some(got) = run_quiet(part, [], .Some(bare_env())) else { return .None }
+    if got.0 != 0 { return .None }
+    for e in std.sys.Fs.list(dir)? { if e.name.starts_with("js-") && !e.name.contains(".part") { std.sys.Fs.remove("$dir/${e.name}") catch { std.sys.IoError { .. } => () } } }
+    std.sys.Fs.rename(part, path)?
+    .Some(path)
+}
+
+/// The first JavaScript engine that works. `wanted` are `name` or `name:path` choices.
+pub fn find_runtime(wanted: Vec<str>, cache: str, tmp: str) -> Option<Runtime> needs { std.sys.Host } fails { Oops } {
+    let tries: Vec<str> = if wanted.len() > 0 { wanted.clone() } else { ["built-in", "bun", "deno", "node"] }
+    for w in tries {
+        let name = std.text.ascii_lower_str(w.split(":")[0])
+        if name == "built-in" {
+            let got = unpack(cache, tmp) catch { std.sys.IoError { .. } => .None }
+            if got is .Some(path) { return .Some(Runtime { name, path, args: [] }) }
+            continue
+        }
+        let path = if w.contains(":") { expand_env(cut(w, name.len() + 1, w.len())) } else { name.clone() }
+        if !(name == "deno" || name == "node" || name == "bun") { fail oops("--js-runtimes knows built-in, bun, deno and node, not \"$name\"") }
+        if std.sys.Fs.exists("$path/$name") ?? false { path = "$path/$name" }
+        let .Some(got) = run_quiet(path, ["--version"], .None) else { continue }
+        if got.0 != 0 { continue }
+        if name == "deno" { return .Some(Runtime { name, path, args: ["run", "--quiet", "--no-prompt", "--no-remote", "--no-npm", "--no-config", "--no-lock"] }) }
+        if name == "bun" { return .Some(Runtime { name, path, args: ["run", "--silent", "--no-install"] }) }
+        let v = got.1.trim().replace("v", "").split(".")
+        let major = digits(v[0]) ?? 0
+        let minor = if v.len() > 1 { digits(v[1]) ?? 0 } else { 0 }
+        // Older ones can't be told to keep their hands off the disk.
+        if major < 20 { continue }
+        return .Some(Runtime { name, path, args: [if major > 23 || (major == 23 && minor >= 5) || (major == 22 && minor >= 13) { "--permission" } else { "--experimental-permission" }] })
+    }
+    .None
+}
+
+/// Where each character of a scrambled signature of a given length goes, and each `n`'s answer.
+pub struct Answers { n: Map<str, str>, sig: Map<u64, Vec<u64>> }
+
+/// Runs the puzzles through the player script `code`.
+pub fn Runtime.solve(r: Runtime, tmp: str, code: str, ns: Vec<str>, sigs: Vec<u64>) -> Answers needs { std.sys.Host } fails { Oops } {
+    let path = "$tmp/solve.js"
+    let ask = std.json.object()
+    ask.push("n", vstrs(ns))
+    ask.push("sig", vlist(sigs.map { x => vint(x) }))
+    let script = "const PLAYER = ${vstr(code).encode()}, ASK = ${std.json.ObjectBuilder.finish(move ask).encode()};\n$SOLVER"
+    std.sys.Fs.write(path, std.bytes.of_str(script)) catch { e => fail oops("can't write $path: $e") }
+    let args = r.args.clone()
+    if r.name == "node" { args.push("--allow-fs-read=$path") }
+    args.push(path.clone())
+    let env: Option<Vec<str>> = if r.name == "built-in" { .Some(bare_env()) } else { .None }
+    if r.name == "bun" {
+        // Or it keeps a copy of the script around.
+        let all: Vec<str> = ["BUN_RUNTIME_TRANSPILER_CACHE_PATH=0"]
+        for kv in std.sys.Env.vars() { if kv.0 != "" && !kv.0.starts_with("=") && kv.0 != "BUN_RUNTIME_TRANSPILER_CACHE_PATH" { all.push("${kv.0}=${kv.1}") } }
+        env = .Some(all)
+    }
+    let got = run_quiet(r.path, args.view_of(), env) ?? fail oops("couldn't start ${r.path}")
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    let out = Answers { n: Map.new(), sig: Map.new() }
+    for line in got.1.split("\n") {
+        if !line.starts_with("bdlp:") { continue }
+        let v = std.json.Value.parse(cut(line, 5, line.len())) catch { _ => break }
+        for c in ns { let a = jstr(v.get_view("n") ?? v, c); if a != "" && a != c { out.n.insert(c.clone(), a) } }
+        for len in sigs {
+            let .Some(xs) = jat(v, "sig.$len") else { continue }
+            let order: Vec<u64> = []
+            for i in 0..xs.len() { order.push(xs.at_view(i).map_or(0, { move x => x.as_u64() ?? 0 })) }
+            if order.len() > 0 { out.sig.insert(len, order) }
+        }
+        return out
+    }
+    let why = got.2.trim()
+    fail oops("YouTube's player script beat bdlp's solver${if why != "" { ": ${head_chars(why, 300)}" } else { "" }}")
+}
+
+priv const SOLVER: str = r#"// Answers the puzzles in YouTube's player script: the `n` value and the scrambled signature.
+// bdlp puts `const PLAYER = "...", ASK = {n: [...], sig: [...]}` in front of this file.
+//
+// Nothing here parses JavaScript. It loads the player against a fake browser, finds the class the
+// player uses for media URLs, and asks that class. The one spot it searches for is where the
+// player builds a media URL: `u = new URLCLASS(url, true); u.set("alr", "yes")`. Newer players
+// hide the names in a string table, indexed as `table[key ^ 123]`; the three known words give `key`.
+function solve(player, ask) {
+  // A stand-in for every browser object: callable, constructible, and endless.
+  const prim = (hint) => (hint === "number" ? 0 : "");
+  const fake = new Proxy(function () {}, {
+    get: (_, k) => (k === Symbol.toPrimitive ? prim : k === Symbol.iterator ? () => [][Symbol.iterator]() : k === "prototype" ? {} : k === "length" ? 0 : k === "then" ? undefined : fake),
+    set: () => true, has: () => true, apply: () => fake, construct: () => fake, deleteProperty: () => true,
+    getOwnPropertyDescriptor: () => undefined, ownKeys: () => ["prototype"], defineProperty: () => true, getPrototypeOf: () => null,
+  });
+  const G = globalThis, define = (k, value) => { try { Object.defineProperty(G, k, { value, writable: true, configurable: true }); } catch {} };
+  const page = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+  define("location", { href: page, origin: "https://www.youtube.com", host: "www.youtube.com", hostname: "www.youtube.com", protocol: "https:", pathname: "/watch", search: "?v=aqz-KE-bpKQ", hash: "", port: "", toString: () => page });
+  define("window", G); define("self", G); define("top", G); define("parent", G);
+  define("document", fake); define("navigator", { userAgent: "Mozilla/5.0", platform: "", language: "en", languages: ["en"], mediaDevices: fake, serviceWorker: fake });
+  for (const k of ["setTimeout", "setInterval", "requestAnimationFrame", "requestIdleCallback", "queueMicrotask", "addEventListener", "removeEventListener", "postMessage", "fetch", "matchMedia"]) define(k, () => 0);
+  for (const k of ["XMLHttpRequest", "HTMLElement", "HTMLVideoElement", "Element", "Node", "Event", "CustomEvent", "MutationObserver", "ResizeObserver", "IntersectionObserver", "MediaSource", "Image", "Worker", "WebSocket", "MessageChannel", "BroadcastChannel", "customElements", "Document", "Window"]) {
+    if (/^[A-Z]/.test(k)) { const C = function () {}; C.prototype = {}; define(k, C); } else define(k, fake);
+  }
+  for (const k of ["localStorage", "sessionStorage", "indexedDB", "caches", "screen", "history", "performance", "crypto"]) if (typeof G[k] === "undefined") define(k, fake);
+
+  // Let us look around inside the player's own scope, even if it stops halfway through loading.
+  const open = /\(function\([\w$]*\)\{(?:'use strict';|"use strict";)?/.exec(player);
+  if (!open) throw "the player has an unknown layout";
+  const cut = open.index + open[0].length;
+  const src = player.slice(0, cut) + "globalThis.__look=function(__s){return eval(__s)};" + player.slice(cut);
+  let crash = "";
+  try { (0, eval)(src); } catch (e) { crash = `; it stopped loading at: ${e && e.message || e}`; }
+  const look = G.__look;
+  if (!look) throw "the player didn't load" + crash;
+
+  const N = "[\\w$]+", PATH = `${N}(?:\\.${N})*`;
+  const word = `(${PATH})\\[(?:(${N})\\^)?(\\d+)(?:\\^(${N}))?\\]`;
+  const site = new RegExp(`(${N})=new (${PATH})\\((${N}),(?:!0|true)\\)[;,]\\1(?:\\.set\\("alr","yes"\\)|\\[${word}\\]\\(${word},${word}\\))`, "g");
+  const classes = new Set(), signers = [];
+  for (const m of player.matchAll(site)) {
+    const [text, , cls, arg, table, v1, n1, v2, , v3, n2, v4, , v5, n3, v6] = m;
+    let key = null;
+    const variable = v1 || v2;
+    if (table) {
+      let words;
+      try { words = look(table); } catch { continue; }
+      if (!Array.isArray(words)) continue;
+      key = words.indexOf("set") ^ Number(n1);
+      if (!variable) key = 0;
+      if (words[key ^ n1] !== "set" || words[key ^ n2] !== "alr" || words[key ^ n3] !== "yes") continue;
+    }
+    classes.add(cls);
+    // The function around it is the nearest one before it whose source contains this spot.
+    const before = player.slice(Math.max(0, m.index - 30000), m.index);
+    const heads = [...before.matchAll(new RegExp(`(?:(${PATH})=function|function (${N}))\\(([^()]*)\\)\\{`, "g"))].reverse();
+    for (const h of heads) {
+      let code;
+      try { code = String(look(h[1] || h[2])); } catch { continue; }
+      if (!code.includes(text)) continue;
+      if (variable) {
+        const set = new RegExp(`\\b${variable.replace(/\$/g, "\\$")}=[^;,=][^;,]*(?=[;,])`);
+        code = code.replace(set, () => `${variable}=${key}`);
+      }
+      const params = h[3].split(",").map((p) => p.split("=")[0].trim());
+      signers.push({ code, at: params.indexOf(arg) });
+      break;
+    }
+  }
+  // Also any other class built as `new C(x, true)`: enough for `n` when the spot above is gone.
+  for (const m of player.matchAll(new RegExp(`new (${PATH})\\(${N},(?:!0|true)\\)`, "g"))) classes.add(m[1]);
+
+  const base = "https://r1---sn-a.googlevideo.com/videoplayback?";
+  const get = (u, k) => { const v = u.get(k); return typeof v === "string" ? v : null; };
+  const out = { n: {}, sig: {}, note: "" };
+  for (const s of signers) {
+    try { s.fn = look(`(${s.code.replace(/^function [\w$]+/, "function")})`); } catch { s.fn = () => null; }
+    // The function can share its body with others and pick by its first arguments. Try them all.
+    s.modes = s.at > 0 ? 256 : 1;
+    s.call = (mode, query, ...rest) => s.fn(...Array(s.at).fill(mode), base + query, ...rest);
+  }
+  const good = (n, v) => (v && v !== n && /^[\w-]+$/.test(v) ? v : null);
+  // Ways to get an `n` answer: straight from the class, or from the function that builds it.
+  const ways = [...classes].map((c) => (n) => get(new (look(c))(base + "n=" + n, true), "n"));
+  for (const s of signers) for (let mode = 0; mode < s.modes; mode++) ways.push((n) => get(s.call(mode, "n=" + n), "n"));
+  const ask1 = (way, n) => { try { return good(n, way(n)); } catch { return null; } };
+  if (ask.n.length) {
+    const way = ways.find((w) => ask1(w, "abcdefghijklmnop"));
+    if (!way) out.note = "couldn't find the n function" + crash;
+    else for (const n of ask.n) { const v = ask1(way, n); if (v) out.n[n] = v; }
+  }
+
+  // The signature is only reordered and trimmed, so one answer per length gives positions.
+  const letters = (len) => Array.from({ length: len }, (_, i) => String.fromCharCode(0x100 + i)).join("");
+  for (const len of ask.sig) {
+    const plain = letters(len);
+    search: for (const s of signers) {
+      for (let mode = 0; mode < s.modes; mode++) {
+        try {
+          const u = s.call(mode, "x=1", "sig", encodeURIComponent(plain));
+          let v = u && get(u, "sig");
+          if (!v) continue;
+          if (v.includes("%")) v = decodeURIComponent(v);
+          const spots = [...v].map((c) => c.charCodeAt(0) - 0x100);
+          if (v === plain || !spots.length || spots.some((i) => !(i >= 0 && i < len))) continue;
+          out.sig[len] = spots;
+          break search;
+        } catch {}
+      }
+    }
+  }
+  if (ask.sig.length && !Object.keys(out.sig).length) out.note += " Couldn't find the signature function" + crash;
+  return JSON.stringify(out);
+}
+(function () {
+  const G = globalThis, print = typeof console === "object" ? (s) => console.log(s) : G.print;
+  let text;
+  try {
+    // Node and Bun: a separate world without access to files, network or this process.
+    const vm = G.process && G.process.getBuiltinModule && G.process.getBuiltinModule("vm");
+    if (vm) {
+      const world = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false } });
+      text = vm.runInContext(`(${solve})(${JSON.stringify(PLAYER)}, ${JSON.stringify(ASK)})`, world, { timeout: 30000 });
+    } else text = solve(PLAYER, ASK);
+  } catch (e) { text = JSON.stringify({ n: {}, sig: {}, note: String(e && e.message || e) }); }
+  print("bdlp:" + text);
+  if (G.process && G.process.exit) G.process.exit(0);
+})();
+"#

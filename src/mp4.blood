@@ -1,0 +1,492 @@
+/// Joins separate video and audio into one ordinary MP4 without ffmpeg.
+///
+/// Sites send fragmented MP4: a `moov` with empty tables, then `moof`+`mdat` pairs. This reads
+/// every fragment's sample list, copies the coded bytes untouched, and writes a plain file with
+/// full sample tables up front, so it seeks everywhere. (ISO/IEC 14496-12.)
+namespace bdlp
+
+priv struct Sample { dur: u32, size: u32, cto: i32, sync: bool }
+/// A run of samples stored back to back in one input file.
+priv struct Chunk { file: u64, off: u64, bytes: u64, first: u64, count: u64, time: u64 }
+priv struct Track {
+    file: u64, id: u32, scale: u32, handler: str,
+    tkhd: Vec<u8>, mdhd: Vec<u8>, hdlr: Vec<u8>, head: Vec<u8>, dinf: Vec<u8>, stsd: Vec<u8>,
+    media_start: u64, start: u64, dur: u64,
+    d_dur: u32, d_size: u32, d_flags: u32,
+    samples: Vec<Sample>, chunks: Vec<Chunk>,
+}
+
+@derive(Copy)
+priv struct Bx { kind: u32, at: u64, body: u64, end: u64 }
+
+priv fn four(s: str) -> u32 {
+    let b: [u8] = s
+    be32(b, 0)
+}
+priv fn be32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+priv fn be64(d: [u8], at: u64) -> u64 { (be32(d, at).to_u64() << 32) | be32(d, at + 4).to_u64() }
+
+/// The boxes directly inside `d[from..to]`. Stops at anything malformed.
+priv fn boxes(d: [u8], from: u64, to: u64) -> Vec<Bx> {
+    let out: Vec<Bx> = []
+    let at = from
+    while at + 8 <= to {
+        let size = be32(d, at).to_u64()
+        let body = at + 8
+        if size == 1 {
+            if at + 16 > to { break }
+            size = be64(d, at + 8)
+            body = at + 16
+        } else if size == 0 { size = to - at }
+        if size < body - at || size > to - at { break }
+        out.push(Bx { kind: be32(d, at + 4), at, body, end: at + size })
+        at = at + size
+    }
+    out
+}
+
+priv fn child(d: [u8], inside: Bx, kind: str) -> Option<Bx> {
+    let k = four(kind)
+    for b in boxes(d, inside.body, inside.end) { if b.kind == k { return .Some(b) } }
+    .None
+}
+
+priv fn bad(what: str) -> Oops { oops("can't join this MP4: $what") }
+
+priv fn need(d: [u8], inside: Bx, kind: str, least: u64) -> Bx fails { Oops } {
+    let .Some(b) = child(d, inside, kind) else { fail bad("no $kind box") }
+    if b.end - b.body < least { fail bad("short $kind box") }
+    b
+}
+
+priv fn whole(d: [u8], b: Bx) -> Vec<u8> { d[b.at..b.end].to_vec() }
+
+priv fn read_track(d: [u8], trak: Bx, moov: Bx, file: u64) -> Track fails { Oops } {
+    let tkhd = need(d, trak, "tkhd", 84)?
+    let mdia = need(d, trak, "mdia", 8)?
+    let mdhd = need(d, mdia, "mdhd", 24)?
+    let hdlr = need(d, mdia, "hdlr", 12)?
+    let minf = need(d, mdia, "minf", 8)?
+    let stbl = need(d, minf, "stbl", 8)?
+    let stsd = need(d, stbl, "stsd", 8)?
+    let dinf = need(d, minf, "dinf", 8)?
+    let v1 = d[tkhd.body] == 1
+    let id = be32(d, tkhd.body + (if v1 { 20 } else { 12 }))
+    let scale = be32(d, mdhd.body + (if d[mdhd.body] == 1 { 20 } else { 12 }))
+    if scale == 0 { fail bad("zero timescale") }
+    let kind = be32(d, hdlr.body + 8)
+    let handler = if kind == four("vide") { "vide" } else if kind == four("soun") { "soun" } else { "other" }
+    let head_kind = if handler == "vide" { "vmhd" } else { "smhd" }
+    let head: Vec<u8> = if child(d, minf, head_kind) is .Some(h) { whole(d, h) } else { [] }
+
+    // Encoder delay: where presentation starts inside the media.
+    let media_start: u64 = 0
+    if child(d, trak, "edts") is .Some(edts) {
+        if child(d, edts, "elst") is .Some(e) {
+            let long = d[e.body] == 1
+            let step: u64 = if long { 20 } else { 12 }
+            let n = be32(d, e.body + 4).to_u64()
+            let at = e.body + 8
+            for _ in 0..std.num.min(n, 16) {
+                if at + step > e.end { break }
+                let t: u64 = if long { be64(d, at + 8) } else { be32(d, at + 4).to_u64() }
+                let is_empty = if long { t == 0xFFFF_FFFF_FFFF_FFFFu64 } else { t == 0xFFFF_FFFFu64 }
+                if !is_empty { media_start = t }
+                at = at + step
+            }
+        }
+    }
+    let t = Track {
+        file, id, scale, handler, tkhd: whole(d, tkhd), mdhd: whole(d, mdhd), hdlr: whole(d, hdlr), head,
+        dinf: whole(d, dinf), stsd: whole(d, stsd), media_start, start: 0, dur: 0,
+        d_dur: 0, d_size: 0, d_flags: 0, samples: [], chunks: [],
+    }
+    if child(d, moov, "mvex") is .Some(mvex) {
+        for b in boxes(d, mvex.body, mvex.end) {
+            if b.kind == four("trex") && b.end - b.body >= 24 && be32(d, b.body + 4) == id {
+                t.d_dur = be32(d, b.body + 12)
+                t.d_size = be32(d, b.body + 16)
+                t.d_flags = be32(d, b.body + 20)
+            }
+        }
+    }
+    t
+}
+
+/// Adds one `moof`'s samples to `tracks`. `base` is the moof's offset in the file.
+priv fn read_moof(d: [u8], base: u64, mut tracks: Vec<Track>, file: u64, file_len: u64) fails { Oops } {
+    for traf in boxes(d, 8, d.len()) {
+        if traf.kind != four("traf") { continue }
+        let tfhd = need(d, traf, "tfhd", 8)?
+        let id = be32(d, tfhd.body + 4)
+        let .Some(ti) = tracks.find_index({ t => t.file == file && t.id == id }) else { continue }
+        let flags = be32(d, tfhd.body) & 0xFFFFFF
+        let at = tfhd.body + 8
+        let want: u64 = (if flags & 1 != 0 { 8 } else { 0 }) + (if flags & 2 != 0 { 4 } else { 0 }) + (if flags & 8 != 0 { 4 } else { 0 }) + (if flags & 16 != 0 { 4 } else { 0 }) + (if flags & 32 != 0 { 4 } else { 0 })
+        if at + want > tfhd.end { fail bad("short tfhd box") }
+        let origin_at = base
+        if flags & 1 != 0 { origin_at = be64(d, at); at = at + 8 }
+        if flags & 2 != 0 { at = at + 4 }
+        let d_dur = tracks[ti].d_dur
+        let d_size = tracks[ti].d_size
+        let d_flags = tracks[ti].d_flags
+        if flags & 8 != 0 { d_dur = be32(d, at); at = at + 4 }
+        if flags & 16 != 0 { d_size = be32(d, at); at = at + 4 }
+        if flags & 32 != 0 { d_flags = be32(d, at) }
+
+        if child(d, traf, "senc") is .Some(_) { fail oops("this video is DRM-protected; bdlp can't download it") }
+        let time = tracks[ti].start + tracks[ti].dur
+        if child(d, traf, "tfdt") is .Some(b) {
+            if b.end - b.body < 8 { fail bad("short tfdt box") }
+            let long = d[b.body] == 1
+            if long && b.end - b.body < 12 { fail bad("short tfdt box") }
+            time = if long { be64(d, b.body + 4) } else { be32(d, b.body + 4).to_u64() }
+        }
+        let count = tracks[ti].samples.len()
+        if count == 0 { tracks[ti].start = time } else {
+            // A gap between fragments: stretch the previous sample so later ones stay on time.
+            let have = tracks[ti].start + tracks[ti].dur
+            if time > have && time - have < 0x7FFF_FFFF {
+                let gap = time - have
+                tracks[ti].samples[count - 1].dur = tracks[ti].samples[count - 1].dur.saturating_add(gap.to_u32())
+                tracks[ti].dur = tracks[ti].dur + gap
+            }
+        }
+
+        let next = origin_at
+        for run in boxes(d, traf.body, traf.end) {
+            if run.kind != four("trun") { continue }
+            if run.end - run.body < 8 { fail bad("short trun box") }
+            let rf = be32(d, run.body) & 0xFFFFFF
+            let signed = d[run.body] != 0
+            let n = be32(d, run.body + 4).to_u64()
+            let p = run.body + 8
+            let per: u64 = (if rf & 0x100 != 0 { 4 } else { 0 }) + (if rf & 0x200 != 0 { 4 } else { 0 }) + (if rf & 0x400 != 0 { 4 } else { 0 }) + (if rf & 0x800 != 0 { 4 } else { 0 })
+            let lead: u64 = (if rf & 1 != 0 { 4 } else { 0 }) + (if rf & 4 != 0 { 4 } else { 0 })
+            if n > 10_000_000 || p + lead + n * per > run.end { fail bad("trun box runs past its end") }
+            if rf & 1 != 0 {
+                let rel = be32(d, p).to_i32()
+                next = (origin_at.to_i64() + rel.to_i64()).to_u64()
+                p = p + 4
+            }
+            let first_flags: Option<u32> = .None
+            if rf & 4 != 0 { first_flags = .Some(be32(d, p)); p = p + 4 }
+            let chunk_time = tracks[ti].start + tracks[ti].dur
+            let first = tracks[ti].samples.len()
+            let bytes: u64 = 0
+            for i in 0..n {
+                let dur = d_dur
+                let size = d_size
+                let sf = d_flags
+                let cto: i32 = 0
+                if rf & 0x100 != 0 { dur = be32(d, p); p = p + 4 }
+                if rf & 0x200 != 0 { size = be32(d, p); p = p + 4 }
+                if rf & 0x400 != 0 { sf = be32(d, p); p = p + 4 }
+                if i == 0 && first_flags is .Some(ff) { sf = ff }
+                if rf & 0x800 != 0 {
+                    let raw = be32(d, p)
+                    if !signed && raw > 0x7FFF_FFFF { fail bad("odd composition offset") }
+                    cto = raw.to_i32()
+                    p = p + 4
+                }
+                tracks[ti].samples.push(Sample { dur, size, cto, sync: sf & 0x10000 == 0 })
+                tracks[ti].dur = tracks[ti].dur + dur.to_u64()
+                bytes = bytes + size.to_u64()
+            }
+            if next > file_len || bytes > file_len - next { fail bad("the file is cut short") }
+            if n > 0 { tracks[ti].chunks.push(Chunk { file, off: next, bytes, first, count: n, time: chunk_time }) }
+            next = next + bytes
+        }
+    }
+}
+
+// ---- writing ----
+
+/// Starts a box and returns where its size goes.
+priv fn begin(mut o: Vec<u8>, kind: str) -> u64 {
+    let at = o.len()
+    o.push_u32_be(0)
+    o.push_u32_be(four(kind))
+    at
+}
+priv fn finish(mut o: Vec<u8>, at: u64) {
+    let n = (o.len() - at).to_u32()
+    o.put_u32_be(at, n)
+}
+
+priv fn put(mut o: Vec<u8>, bytes: [u8]) { o.push_bytes(bytes) }
+
+priv fn scaled(t: u64, from: u32, to: u32) -> u64 { t / from.to_u64() * to.to_u64() + t % from.to_u64() * to.to_u64() / from.to_u64() }
+
+priv const MOVIE_SCALE: u32 = 1000
+
+/// How long `t` plays, rounded up so the last frame isn't clipped. Reordered frames are shown
+/// later than they're decoded, so this looks for the latest one on screen.
+priv fn shown_ms(t: Track) -> u64 {
+    let at: i64 = 0
+    let last: i64 = 0
+    for s in t.samples {
+        last = std.num.max(last, at + s.cto.to_i64() + s.dur.to_i64())
+        at = at + s.dur.to_i64()
+    }
+    let units = std.num.max(last - t.media_start.to_i64(), 0).to_u64()
+    let ms = scaled(units, t.scale, MOVIE_SCALE)
+    if scaled(ms, MOVIE_SCALE, t.scale) < units { ms + 1 } else { ms }
+}
+
+/// Writes the `moov` for `tracks`, with chunk `i` of track `t` at `offs[t][i]`.
+priv fn write_moov(tracks: Vec<Track>, offs: Vec<Vec<u64>>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let earliest: u64 = 0xFFFF_FFFF_FFFF
+    let longest: u64 = 0
+    for t in tracks { earliest = std.num.min(earliest, scaled(t.start, t.scale, MOVIE_SCALE)) }
+    for t in tracks {
+        let shown = shown_ms(t)
+        longest = std.num.max(longest, scaled(t.start, t.scale, MOVIE_SCALE) - earliest + shown)
+    }
+    let moov = begin(mut o, "moov")
+    let mvhd = begin(mut o, "mvhd")
+    o.push_u32_be(0x0100_0000)
+    o.push_u64_be(0)
+    o.push_u64_be(0)
+    o.push_u32_be(MOVIE_SCALE)
+    o.push_u64_be(longest)
+    o.push_u32_be(0x0001_0000)
+    o.push_u32_be(0x0100_0000)
+    o.push_u64_be(0)
+    for m in [0x10000u32, 0u32, 0u32, 0u32, 0x10000u32, 0u32, 0u32, 0u32, 0x40000000u32] { o.push_u32_be(m) }
+    for _ in 0..6 { o.push_u32_be(0) }
+    o.push_u32_be((tracks.len() + 1).to_u32())
+    finish(mut o, mvhd)
+
+    for ti in 0..tracks.len() {
+        let t = tracks[ti]
+        let shown = shown_ms(t)
+        let delay = scaled(t.start, t.scale, MOVIE_SCALE) - earliest
+        let trak = begin(mut o, "trak")
+        let tkhd = begin(mut o, "tkhd")
+        // Version 1, enabled and in the movie. The tail (layer, volume, matrix, size) is copied.
+        o.push_u32_be(0x0100_0003)
+        o.push_u64_be(0)
+        o.push_u64_be(0)
+        o.push_u32_be((ti + 1).to_u32())
+        o.push_u32_be(0)
+        o.push_u64_be(delay + shown)
+        put(mut o, t.tkhd.view_of()[t.tkhd.len() - 60..t.tkhd.len()])
+        finish(mut o, tkhd)
+
+        let edts = begin(mut o, "edts")
+        let elst = begin(mut o, "elst")
+        o.push_u32_be(0x0100_0000)
+        o.push_u32_be(if delay > 0 { 2 } else { 1 })
+        if delay > 0 {
+            o.push_u64_be(delay)
+            o.push_u64_be(0xFFFF_FFFF_FFFF_FFFF)
+            o.push_u32_be(0x10000)
+        }
+        o.push_u64_be(shown)
+        o.push_u64_be(t.media_start)
+        o.push_u32_be(0x10000)
+        finish(mut o, elst)
+        finish(mut o, edts)
+
+        let mdia = begin(mut o, "mdia")
+        let mdhd = begin(mut o, "mdhd")
+        o.push_u32_be(0x0100_0000)
+        o.push_u64_be(0)
+        o.push_u64_be(0)
+        o.push_u32_be(t.scale)
+        o.push_u64_be(t.dur)
+        put(mut o, t.mdhd.view_of()[t.mdhd.len() - 4..t.mdhd.len()])
+        finish(mut o, mdhd)
+        put(mut o, t.hdlr.view_of())
+        let minf = begin(mut o, "minf")
+        put(mut o, t.head.view_of())
+        put(mut o, t.dinf.view_of())
+        let stbl = begin(mut o, "stbl")
+        put(mut o, t.stsd.view_of())
+
+        let stts = begin(mut o, "stts")
+        o.push_u32_be(0)
+        let count_at = o.len()
+        o.push_u32_be(0)
+        let runs: u32 = 0
+        let i: u64 = 0
+        while i < t.samples.len() {
+            let j = i
+            while j < t.samples.len() && t.samples[j].dur == t.samples[i].dur { j = j + 1 }
+            o.push_u32_be((j - i).to_u32())
+            o.push_u32_be(t.samples[i].dur)
+            runs = runs + 1
+            i = j
+        }
+        o.put_u32_be(count_at, runs)
+        finish(mut o, stts)
+
+        if t.samples.any({ s => s.cto != 0 }) {
+            let ctts = begin(mut o, "ctts")
+            o.push_u32_be(if t.samples.any({ s => s.cto < 0 }) { 0x0100_0000 } else { 0 })
+            let ctts_at = o.len()
+            o.push_u32_be(0)
+            runs = 0
+            i = 0
+            while i < t.samples.len() {
+                let j = i
+                while j < t.samples.len() && t.samples[j].cto == t.samples[i].cto { j = j + 1 }
+                o.push_u32_be((j - i).to_u32())
+                o.push_u32_be(t.samples[i].cto.to_u32())
+                runs = runs + 1
+                i = j
+            }
+            o.put_u32_be(ctts_at, runs)
+            finish(mut o, ctts)
+        }
+
+        if t.samples.any({ s => !s.sync }) {
+            let stss = begin(mut o, "stss")
+            o.push_u32_be(0)
+            let stss_at = o.len()
+            o.push_u32_be(0)
+            runs = 0
+            for k in 0..t.samples.len() {
+                if t.samples[k].sync { o.push_u32_be((k + 1).to_u32()); runs = runs + 1 }
+            }
+            o.put_u32_be(stss_at, runs)
+            finish(mut o, stss)
+        }
+
+        let stsc = begin(mut o, "stsc")
+        o.push_u32_be(0)
+        let stsc_at = o.len()
+        o.push_u32_be(0)
+        runs = 0
+        for k in 0..t.chunks.len() {
+            if k > 0 && t.chunks[k].count == t.chunks[k - 1].count { continue }
+            o.push_u32_be((k + 1).to_u32())
+            o.push_u32_be(t.chunks[k].count.to_u32())
+            o.push_u32_be(1)
+            runs = runs + 1
+        }
+        o.put_u32_be(stsc_at, runs)
+        finish(mut o, stsc)
+
+        let stsz = begin(mut o, "stsz")
+        o.push_u64_be(0)
+        o.push_u32_be(t.samples.len().to_u32())
+        for s in t.samples { o.push_u32_be(s.size) }
+        finish(mut o, stsz)
+
+        let co64 = begin(mut o, "co64")
+        o.push_u32_be(0)
+        o.push_u32_be(t.chunks.len().to_u32())
+        for off in offs[ti] { o.push_u64_be(off) }
+        finish(mut o, co64)
+        finish(mut o, stbl)
+        finish(mut o, minf)
+        finish(mut o, mdia)
+        finish(mut o, trak)
+    }
+    finish(mut o, moov)
+    o
+}
+
+priv fn io_oops(e: std.sys.IoError) -> Oops { oops("file trouble while joining: $e") }
+
+priv fn load(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Oops } {
+    let into = std.bytes.Bytes.with_capacity(len)
+    while into.len() < len {
+        let got = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into) catch { e => fail io_oops(e) }
+        if got == 0 { fail bad("the file is cut short") }
+    }
+    into.into_vec()
+}
+
+/// Joins the fragmented MP4s `inputs` into `out`. Also tidies a single one.
+pub fn mp4_join(inputs: [str], out: str) needs { std.sys.Fs } fails { Oops } {
+    let tracks: Vec<Track> = []
+    for fi in 0..inputs.len() {
+        let fd = std.sys.Fs.open(inputs[fi], .Read) catch { e => fail io_oops(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        let len = std.sys.Fs.size(fd) catch { e => fail io_oops(e) }
+        let at: u64 = 0
+        let seen_moov = false
+        while at + 8 <= len {
+            let head = load(fd, at, std.num.min(16, len - at))?
+            let size = be32(head.view_of(), 0).to_u64()
+            let kind = be32(head.view_of(), 4)
+            if size == 1 && head.len() == 16 { size = be64(head.view_of(), 8) }
+            if size == 0 { size = len - at }
+            if size < 8 || size > len - at { fail bad("the file is cut short") }
+            if kind == four("moov") || kind == four("moof") {
+                if size > 268_435_456 { fail bad("huge header") }
+                let d = load(fd, at, size)?
+                if kind == four("moov") {
+                    if !seen_moov {
+                        let top = Bx { kind, at: 0, body: 8, end: size }
+                        for b in boxes(d.view_of(), 8, size) {
+                            if b.kind != four("trak") { continue }
+                            let t = read_track(d.view_of(), b, top, fi)?
+                            if t.handler != "other" { tracks.push(t) }
+                        }
+                    }
+                    seen_moov = true
+                } else {
+                    read_moof(d.view_of(), at, mut tracks, fi, len)?
+                }
+            }
+            at = at + size
+        }
+        if !seen_moov { fail bad("no header in it") }
+    }
+    tracks.retain({ t => t.samples.len() > 0 })
+    if tracks.len() == 0 { fail bad("it isn't fragmented") }
+
+    // Interleave by start time so playback never has to jump far.
+    let order: Vec<(u64, u64, u64)> = []
+    for ti in 0..tracks.len() {
+        for ci in 0..tracks[ti].chunks.len() {
+            order.push((scaled(tracks[ti].chunks[ci].time, tracks[ti].scale, 90000), ti, ci))
+        }
+    }
+    order.sort_by({ (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+
+    let offs: Vec<Vec<u64>> = []
+    for t in tracks { offs.push(Vec.filled(t.chunks.len(), 0u64)) }
+    let ftyp: Vec<u8> = []
+    let f = begin(mut ftyp, "ftyp")
+    ftyp.push_u32_be(four("isom"))
+    ftyp.push_u32_be(512)
+    for brand in ["isom", "iso2", "mp41"] { ftyp.push_u32_be(four(brand)) }
+    finish(mut ftyp, f)
+    // Offsets are fixed-width, so the header's size doesn't depend on them.
+    let pos = ftyp.len() + write_moov(tracks, offs).len() + 16
+    let media: u64 = 0
+    for (_, ti, ci) in order {
+        offs[ti][ci] = pos + media
+        media = media + tracks[ti].chunks[ci].bytes
+    }
+
+    let w = std.sys.Fs.open(out, .Truncate) catch { e => fail io_oops(e) }
+    defer std.sys.Fs.close_quiet(move w)
+    let head = ftyp
+    head.append_move(write_moov(tracks, offs))
+    head.push_u32_be(1)
+    head.push_u32_be(four("mdat"))
+    head.push_u64_be(media + 16)
+    std.sys.Fs.write_all(w, head.view_of()) catch { e => fail io_oops(e) }
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move fds) { move x => std.sys.Fs.close_quiet(move x) }
+    for p in inputs { fds.push_linear(std.sys.Fs.open(p, .Read) catch { e => fail io_oops(e) }) }
+    for (_, ti, ci) in order {
+        let c = tracks[ti].chunks[ci]
+        let done: u64 = 0
+        while done < c.bytes {
+            let n = std.num.min(c.bytes - done, 4_194_304)
+            let part = load(fds[c.file], c.off + done, n)?
+            std.sys.Fs.write_all(w, part.view_of()) catch { e => fail io_oops(e) }
+            done = done + n
+        }
+    }
+}

@@ -1,0 +1,182 @@
+/// DASH manifests (MPEG-DASH, ISO 23009-1), as far as video sites use them.
+namespace bdlp
+
+/// An XML element. Its text is only what comes before its first child.
+priv struct Tag { name: str, attrs: Map<str, str>, text: str, kids: Vec<u64> }
+
+priv fn Tag.at(t: Tag, key: str) -> str { t.attrs.lookup(key) ?? "" }
+
+/// Every element, the root first. Namespaces are dropped.
+priv fn elements(xml: str) -> Vec<Tag> {
+    let out: Vec<Tag> = [Tag { name: "", attrs: Map.new(), text: "", kids: [] }]
+    let open: Vec<u64> = [0]
+    let at: u64 = 0
+    while xml.find_sub_in(at, xml.len(), "<") is .Some(i) {
+        if cut(xml, i, std.num.min(i + 4, xml.len())) == "<!--" { at = (xml.find_sub_in(i, xml.len(), "-->") ?? xml.len() - 3) + 3; continue }
+        let end = xml.find_sub_in(i, xml.len(), ">") ?? break
+        let inner = cut(xml, i + 1, end)
+        let text = cut(xml, at, i).trim()
+        if text != "" && open.len() > 0 { out[open[open.len() - 1]].text.push(unescape(text)) }
+        at = end + 1
+        if inner.starts_with("?") || inner.starts_with("!") { continue }
+        if inner.starts_with("/") { if open.len() > 1 { let _ = open.pop() ?? 0 }; continue }
+        let closed = inner.ends_with("/")
+        if closed { inner = cut(inner, 0, inner.len() - 1) }
+        let stop: u64 = 0
+        let b: [u8] = inner
+        while stop < b.len() && b[stop] > 32 { stop = stop + 1 }
+        let name = cut(inner, 0, stop)
+        let attrs: Map<str, str> = Map.new()
+        while stop < b.len() {
+            let eq = inner.find_sub_in(stop, inner.len(), "=") ?? break
+            if eq + 1 >= b.len() { break }
+            let q = cut(inner, eq + 1, eq + 2)
+            let to = inner.find_sub_in(eq + 2, inner.len(), q) ?? break
+            attrs.insert(cut(inner, stop, eq).trim(), unescape(cut(inner, eq + 2, to)))
+            stop = to + 1
+        }
+        let parts = name.split(":")
+        let me = out.len()
+        out.push(Tag { name: parts[parts.len() - 1].clone(), attrs, text: "", kids: [] })
+        out[open[open.len() - 1]].kids.push(me)
+        if !closed { open.push(me) }
+    }
+    out
+}
+priv fn kids(all: Vec<Tag>, of: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in all[of].kids { if all[k].name == name { out.push(k) } }
+    out
+}
+
+priv fn base_of(all: Vec<Tag>, i: u64, b: str) -> str {
+    let k = kids(all, i, "BaseURL")
+    if k.len() > 0 { resolve(b, all[k[0]].text) } else { b.clone() }
+}
+priv fn either(all: Vec<Tag>, a: u64, b: u64, key: str) -> str { if all[a].at(key) != "" { all[a].at(key) } else { all[b].at(key) } }
+priv fn piece(link: str, secs: f64) -> std.json.Value {
+    let g = Info.new()
+    g.put("url", vstr(link))
+    if secs > 0.0 { g.put("duration", vnum(secs)) }
+    g.value()
+}
+
+/// `PT1H2M3.5S` in seconds.
+pub fn iso_span(s: str) -> f64 {
+    let at = s.find_sub_in(0, s.len(), "T") ?? return 0.0
+    let total: f64 = (digits(rx_first("P([0-9]+)D", s)) ?? 0).to_f64() * 86400.0
+    let num = ""
+    for c in chars(cut(s, at + 1, s.len())) {
+        if (c >= 48 && c <= 57) || c == 46 { std.text.push_scalar(mut num, c); continue }
+        total = total + (number(num) ?? 0.0) * (if c == 72 { 3600.0 } else if c == 77 { 60.0 } else { 1.0 })
+        num = ""
+    }
+    total
+}
+
+/// Fills in `$Number%05d$` and friends.
+priv fn dash_name(pattern: str, id: str, rate: str, num: u64, time: u64) -> str {
+    let out = ""
+    let parts = pattern.split("$$")
+    for i in 0..parts.len() {
+        if i % 2 == 0 { out.push(parts[i]); continue }
+        if parts[i] == "" { out.push("$$"); continue }
+        let p = parts[i].split("%0")
+        let v = match p[0] { "RepresentationID" => id.clone(), "Bandwidth" => rate.clone(), "Number" => "$num", "Time" => "$time", _ => "" }
+        out.push(if p.len() > 1 { pad(v, digits(p[1].replace("d", "")) ?? 0, false, "0") } else { v })
+    }
+    out
+}
+
+pub fn dash_formats(xml: str, url: str) -> Vec<Info> fails { Oops } {
+    let all = elements(xml)
+    let roots = kids(all, 0, "MPD")
+    if roots.len() == 0 { fail oops("that isn't a DASH manifest") }
+    let root = roots[0]
+    let live = all[root].at("type") == "dynamic"
+    let whole = iso_span(all[root].at("mediaPresentationDuration"))
+    let top = base_of(all, root, url)
+    let out: Vec<Info> = []
+    for p in kids(all, root, "Period") {
+        let span = iso_span(all[p].at("duration"))
+        if span == 0.0 { span = whole }
+        let pbase = base_of(all, p, top)
+        for s in kids(all, p, "AdaptationSet") {
+            let sbase = base_of(all, s, pbase)
+            if kids(all, s, "ContentProtection").len() > 0 { continue }
+            for r in kids(all, s, "Representation") {
+                let mime = either(all, r, s, "mimeType")
+                if !mime.starts_with("video/") && !mime.starts_with("audio/") { continue }
+                let rbase = base_of(all, r, sbase)
+                let id = all[r].at("id")
+                let rate = all[r].at("bandwidth")
+                let f = Info.new()
+                f.put("format_id", vstr(if id != "" { id } else { "dash-$rate" }))
+                f.put("url", vstr(rbase))
+                f.put("manifest_url", vstr(url))
+                f.put("ext", vstr(if mime == "audio/mp4" { "m4a" } else { mime.split("/")[1].clone() }))
+                f.put("protocol", vstr("http_dash_segments"))
+                f.count("width", digits(either(all, r, s, "width")) ?? 0)
+                f.count("height", digits(either(all, r, s, "height")) ?? 0)
+                f.count("asr", digits(either(all, r, s, "audioSamplingRate")) ?? 0)
+                f.put("tbr", vnum((number(rate) ?? 0.0) / 1000.0))
+                let fps = either(all, r, s, "frameRate").split("/")
+                if number(fps[0]) is .Some(x) { f.put("fps", vnum(if fps.len() > 1 { x / (number(fps[1]) ?? 1.0) } else { x })) }
+                f.text("language", all[s].at("lang"))
+                put_codecs(mut f, either(all, r, s, "codecs"))
+                if mime.starts_with("video/") { if !f.has("acodec") { f.put("acodec", vstr("none")) } } else { f.put("vcodec", vstr("none")) }
+                f.put("container", vstr("${f.str("ext")}_dash"))
+                if live { f.put("is_live", vbool(true)) }
+                let frags: Vec<std.json.Value> = []
+                let list = kids(all, r, "SegmentList")
+                if list.len() == 0 { list = kids(all, s, "SegmentList") }
+                let tpl = kids(all, r, "SegmentTemplate")
+                if tpl.len() == 0 { tpl = kids(all, s, "SegmentTemplate") }
+                if tpl.len() == 0 { tpl = kids(all, p, "SegmentTemplate") }
+                let lines = if list.len() > 0 { kids(all, list[0], "SegmentTimeline") } else if tpl.len() > 0 { kids(all, tpl[0], "SegmentTimeline") } else { [] }
+                if lines.len() == 0 { lines = kids(all, p, "SegmentTimeline") }
+                let src: Option<u64> = if list.len() > 0 { .Some(list[0]) } else if tpl.len() > 0 { .Some(tpl[0]) } else { .None }
+                if src is .Some(k) {
+                    let scale = number(all[k].at("timescale")) ?? 1.0
+                    // Start and length of every piece.
+                    let marks: Vec<(u64, u64)> = []
+                    if lines.len() > 0 {
+                        let now: u64 = 0
+                        for x in kids(all, lines[0], "S") {
+                            if digits(all[x].at("t")) is .Some(n) { now = n }
+                            let d = digits(all[x].at("d")) ?? 0
+                            for _ in 0..(digits(all[x].at("r")) ?? 0) + 1 { marks.push((now, d)); now = now + d }
+                        }
+                    }
+                    let each = digits(all[k].at("duration")) ?? 0
+                    if list.len() > 0 {
+                        for x in kids(all, k, "Initialization") { frags.push(piece(resolve(rbase, all[x].at("sourceURL")), 0.0)) }
+                        let n: u64 = 0
+                        for x in kids(all, k, "SegmentURL") {
+                            let d = if n < marks.len() { marks[n].1 } else { each }
+                            n = n + 1
+                            frags.push(piece(resolve(rbase, all[x].at("media")), d.to_f64() / scale))
+                        }
+                    } else {
+                        let first = digits(all[k].at("startNumber")) ?? 1
+                        if marks.len() == 0 && each > 0 && span > 0.0 {
+                            for i in 0..(span * scale / each.to_f64()).ceil().to_u64() { marks.push((i * each, each)) }
+                        }
+                        if all[k].at("initialization") != "" { frags.push(piece(resolve(rbase, dash_name(all[k].at("initialization"), id, rate, 0, 0)), 0.0)) }
+                        for i in 0..marks.len() { frags.push(piece(resolve(rbase, dash_name(all[k].at("media"), id, rate, first + i, marks[i].0)), marks[i].1.to_f64() / scale)) }
+                    }
+                }
+                if frags.len() > 0 { f.put("fragments", vlist(frags)) } else { f.put("protocol", vstr("https")) }
+                // Later periods continue the same format.
+                let same: Option<u64> = .None
+                for i in 0..out.len() { if out[i].str("format_id") == f.str("format_id") { same = .Some(i) } }
+                if same is .Some(i) && out[i].get("fragments") is .Some(old) && f.get("fragments") is .Some(more) {
+                    let both: Vec<std.json.Value> = []
+                    for x in [old.clone(), more.clone()] { for j in 0..x.len() { if x.at_view(j) is .Some(g) { both.push(g.to_owned()) } } }
+                    out[i].put("fragments", vlist(both))
+                } else { out.push(f) }
+            }
+        }
+    }
+    out
+}

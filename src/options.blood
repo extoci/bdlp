@@ -1,0 +1,556 @@
+/// Every option bdlp has, in one table: it drives the parser, config files, aliases and --help.
+namespace bdlp
+
+/// `names | kind | key | value name | help`. Kinds: `on`, `off`, `is X` (sets X), `one` (last
+/// wins), `many` (adds up), `two`/`three` (that many values, kept as separate items), `none`
+/// (forgets the key). A `#` line starts a section. Options without help are synonyms.
+priv const TABLE: str = r"# Common
+-a --audio|on|audio||The best audio only, in its original format
+-r --max-height|one|height|HEIGHT|Best quality up to this height, such as 1080
+-b --cookies-from-browser|one|browser|NAME[:PROFILE]|Use the logins from helium, ardia, chromium, chrome or brave
+-o --output|many|output|[TYPE:]TEMPLATE|Where to save, such as '%(uploader)s/%(title)s.%(ext)s'. A folder ends in /
+-P --paths|many|paths|[TYPE:]FOLDER|Folder for finished files; also temp:, subtitle:, thumbnail: and so on
+-F --list-formats|on|list_formats||List the formats instead of downloading
+-f --format|one|format|FORMAT|What to download, such as 137+140 or 'bv*[height<=720]+ba/b'
+-S --format-sort|many|sort|ORDER|What counts as best, such as res:1080,vcodec:h264,size
+-t --preset-alias|many|preset|NAME|A ready-made set of options: mp3, aac, mp4, mkv or sleep
+-q --quiet|on|quiet||Print only errors and finished files' paths
+-s --simulate|on|simulate||Do everything except downloading and writing files
+-v --verbose|on|verbose||Say more about what is going on
+-h --help|on|help||Show this help
+--version|on|version||Show the version
+# Choosing videos
+-I --playlist-items|one|items|ITEMS|Positions in the playlist: 1,3,7 or 2:10 or -5: (the last five)
+--no-playlist|on|no_playlist||For a link to a video in a playlist, take only the video
+--yes-playlist|off|no_playlist||For such a link, take the playlist
+--flat-playlist|on|flat||List a playlist's entries without looking at each video
+--no-flat-playlist|off|flat||
+--playlist-random|on|random||Download playlists in random order
+--playlist-reverse|on|reverse||Download playlists from the end
+--no-playlist-reverse|off|reverse||
+--lazy-playlist|on|lazy||Start downloading before the whole playlist is known
+--no-lazy-playlist|off|lazy||
+--playlist-start|one|start|N|
+--playlist-end|one|end|N|
+--date|one|date|DATE|Only videos uploaded on this day: 20240131, today, now-2weeks
+--datebefore|one|datebefore|DATE|Only videos uploaded on or before this day
+--dateafter|one|dateafter|DATE|Only videos uploaded on or after this day
+--match-filters --match-filter|many|match|FILTER|Only matching videos, such as 'duration>600 & !is_live'. Repeat for alternatives; - asks each time
+--no-match-filters|none|match||
+--break-match-filters|many|break_match|FILTER|Like --match-filters, but stop at the first video that doesn't match
+--no-break-match-filters|none|break_match||
+--match-title|one|match_title|REGEX|
+--reject-title|one|reject_title|REGEX|
+--min-views|one|min_views|N|
+--max-views|one|max_views|N|
+--min-filesize|one|min_size|SIZE|Skip files smaller than this, such as 50k or 44.6M
+--max-filesize|one|max_size|SIZE|Skip files bigger than this
+--age-limit|one|age|YEARS|Only videos suitable for this age
+--download-archive|one|archive|FILE|Skip the videos listed in this file, and add the downloaded ones to it
+--no-download-archive|none|archive||
+--force-write-archive --force-write-download-archive --force-download-archive|on|force_archive||Add to the archive even when nothing is downloaded
+--break-on-existing|on|break_existing||Stop at the first video that's already in the archive
+--no-break-on-existing|off|break_existing||
+--break-on-reject|on|break_reject||
+--break-per-input|on|break_per||--break-* and --max-downloads act on each URL separately
+--no-break-per-input|off|break_per||
+--max-downloads|one|max|N|Stop after this many files
+--skip-playlist-after-errors|one|max_errors|N|Give up on a playlist after this many failures
+-B --batch-file|one|batch|FILE|Read URLs from a file, one per line; - reads standard input
+--no-batch-file|none|batch||
+--load-info-json|one|load_info|FILE|Download from a saved .info.json
+--default-search|one|search|PREFIX|What to do with words that aren't a URL: ytsearch (the default), ytsearch5, error
+# Live
+--live-from-start|on|from_start||Record a live stream from its beginning
+--no-live-from-start|off|from_start||
+--wait-for-video|one|wait|MIN[-MAX]|Wait for scheduled streams, checking again after this many seconds
+--no-wait-for-video|none|wait||
+# Formats
+--format-sort-force --S-force|on|sort_force||Let -S outrank everything, even whether a format has video
+--no-format-sort-force|off|sort_force||
+--format-sort-reset|none|sort||Forget the -S options given so far
+--video-multistreams|on|videos||Allow several videos in one file
+--no-video-multistreams|off|videos||
+--audio-multistreams|on|audios||Allow several audios in one file
+--no-audio-multistreams|off|audios||
+--prefer-free-formats|on|free||Prefer open formats such as webm at the same quality
+--no-prefer-free-formats|off|free||
+--check-formats|is selected|check||Check that the chosen formats can be downloaded
+--check-all-formats|is all|check||Check all formats
+--no-check-formats|is no|check||
+--all-formats|on|all_formats||
+--merge-output-format|one|merge|FORMAT|File type when joining video and audio, such as mp4/mkv
+--ignore-no-formats-error|on|no_formats_ok||Don't fail when there is nothing to download; useful for metadata
+--no-ignore-no-formats-error|off|no_formats_ok||
+# Files
+--restrict-filenames|on|restrict||Only plain ASCII without spaces in file names
+--no-restrict-filenames|off|restrict||
+--windows-filenames|is yes|windows||Make file names work on Windows
+--no-windows-filenames|is no|windows||Only replace what Linux and macOS can't store
+--trim-filenames --trim-file-names|one|trim|LENGTH|Cut file names to this many characters
+--output-na-placeholder|one|na|TEXT|Text for missing fields in templates; NA by default
+--autonumber-start|one|auto_start|N|
+--autonumber-size|one|auto_size|N|
+--id|on|by_id||
+-w --no-overwrites|is no|overwrite||Never replace any file
+--force-overwrites --yes-overwrites --force|is yes|overwrite||Download again and replace files, videos included
+--no-force-overwrites|none|overwrite||
+-c --continue|off|no_continue||
+--no-continue|on|no_continue||Start interrupted downloads over
+--no-part|on|no_part||Write straight to the final name
+--part|off|no_part||
+--mtime|on|mtime||Date the file by when the video was uploaded
+--no-mtime|off|mtime||
+--write-description|on|w_description||Save the description to a .description file
+--no-write-description|off|w_description||
+--write-info-json|on|w_info||Save everything known about the video to an .info.json file
+--no-write-info-json|off|w_info||
+--write-playlist-metafiles|off|no_pl_files||
+--no-write-playlist-metafiles|on|no_pl_files||Don't write such files for the playlist itself
+--clean-info-json --clean-infojson|off|raw_info||
+--no-clean-info-json --no-clean-infojson|on|raw_info||Keep internal fields in the .info.json
+--write-comments --get-comments|on|comments||Fetch comments into the .info.json
+--no-write-comments --no-get-comments|off|comments||
+--write-thumbnail|is one|w_thumb||Save the thumbnail
+--no-write-thumbnail|none|w_thumb||
+--write-all-thumbnails|is all|w_thumb||Save every size of the thumbnail
+--list-thumbnails|on|list_thumbs||List the thumbnails
+--write-link|on|w_link||Save a shortcut to the page, in this system's format
+--write-url-link|on|w_url||Save a .url shortcut (Windows, macOS)
+--write-webloc-link|on|w_webloc||Save a .webloc shortcut (macOS)
+--write-desktop-link|on|w_desktop||Save a .desktop shortcut (Linux)
+--cache-dir|one|cache|FOLDER|Where to keep solved player scripts
+--no-cache-dir|is no|cache||Don't keep them
+--rm-cache-dir|on|rm_cache||Delete them
+# Subtitles
+--write-subs --write-srt|on|subs||Save subtitles
+--no-write-subs --no-write-srt|off|subs||
+--write-auto-subs --write-automatic-subs|on|auto_subs||Save automatic captions and translations
+--no-write-auto-subs --no-write-automatic-subs|off|auto_subs||
+--all-subs|on|all_subs||
+--list-subs|on|list_subs||List the subtitles
+--sub-format|one|sub_format|FORMAT|Such as srt or ass/srt/best
+--sub-langs --srt-langs|many|sub_langs|LANGS|Languages as patterns: en.*,ja or all,-live_chat
+--embed-subs|on|embed_subs||Put the subtitles into the video file
+--no-embed-subs|off|embed_subs||
+--convert-subs --convert-sub --convert-subtitles|one|convert_subs|FORMAT|srt, vtt, ass or lrc
+# After downloading (needs ffmpeg)
+-x --extract-audio|on|extract||Turn the video into an audio file
+--audio-format|one|audio_format|FORMAT|best, aac, alac, flac, m4a, mp3, opus, vorbis or wav
+--audio-quality|one|audio_quality|QUALITY|0 (best) to 10 (worst), or a bitrate such as 128K; 5 by default
+--remux-video|one|remux|FORMAT|Change the container without re-encoding: mp4, or 'mov>mp4/mkv'
+--recode-video|one|recode|FORMAT|Re-encode if needed
+--embed-thumbnail|on|embed_thumb||Put the thumbnail into the file as cover art
+--no-embed-thumbnail|off|embed_thumb||
+--embed-metadata --add-metadata|on|embed_meta||Put title, artist, date, chapters and so on into the file
+--no-embed-metadata --no-add-metadata|off|embed_meta||
+--embed-chapters --add-chapters|is yes|embed_chapters||Put chapter marks into the file
+--no-embed-chapters --no-add-chapters|is no|embed_chapters||
+--embed-info-json|is yes|embed_info||Attach the .info.json to mkv files
+--no-embed-info-json|is no|embed_info||
+--parse-metadata|many|meta|[WHEN:]FROM:TO|Read fields out of others: 'title:%(artist)s - %(title)s'
+--metadata-from-title|many|meta_title|FORMAT|
+--replace-in-metadata|three|meta|[WHEN:]FIELDS REGEX TEXT|Replace text in fields
+--xattrs --xattr|on|xattrs||Store title, date and source in the file's extended attributes
+--convert-thumbnails|one|convert_thumbs|FORMAT|jpg, png or webp
+--split-chapters --split-tracks|on|split||Cut the video into one file per chapter
+--no-split-chapters --no-split-tracks|off|split||
+--remove-chapters|many|cut|REGEX|Cut out chapters whose title matches, or times as '*10:15-inf'
+--no-remove-chapters|none|cut||
+--download-sections|many|sections|REGEX|Only the chapters whose title matches, or times as '*10:15-20:00'
+--force-keyframes-at-cuts|on|keyframes||Re-encode around cuts so they are exact
+--no-force-keyframes-at-cuts|off|keyframes||
+--concat-playlist|one|concat|WHEN|Join a playlist into one file: never, always or multi_video
+--fixup|one|fixup|HOW|Repair known faults: never, warn or detect_or_warn (the default)
+--postprocessor-args --ppa|many|ppa|NAME:ARGS|Extra options for ffmpeg, such as 'Merger+ffmpeg_o1:-crf 20'
+--ffmpeg-location|one|ffmpeg|PATH|Where ffmpeg is
+-k --keep-video|on|keep||Keep the files the result was made from
+--no-keep-video|off|keep||
+--post-overwrites|off|no_post_overwrite||
+--no-post-overwrites|on|no_post_overwrite||Don't replace converted files
+--exec|many|exec|[WHEN:]COMMAND|Run a command for each file; {} or %(filepath)q is its path
+--no-exec|none|exec||
+--exec-before-download|many|exec_before|COMMAND|
+--no-exec-before-download|none|exec_before||
+# SponsorBlock
+--sponsorblock-mark|many|sb_mark|CATEGORIES|Mark these as chapters: sponsor, intro, outro, selfpromo, preview, filler, interaction, music_offtopic, hook, poi_highlight, chapter, all
+--sponsorblock-remove|many|sb_remove|CATEGORIES|Cut these out; 'default' is everything but filler
+--sponsorblock-chapter-title|one|sb_title|TEMPLATE|Title of marked chapters
+--no-sponsorblock|on|no_sb||Switch both off
+--sponsorblock-api|one|sb_api|URL|Server to ask
+# Output
+-O --print|many|print|[WHEN:]TEMPLATE|Print fields, such as title or '%(id)s %(duration_string)s'
+--print-to-file|two|print_file|[WHEN:]TEMPLATE FILE|Add them to a file instead
+-j --dump-json|on|json||Print everything known about each video as JSON
+-J --dump-single-json|on|json_one||Print one JSON value per URL, playlists included
+--print-json|on|json_print||
+-g --get-url|on|get_url||
+-e --get-title|on|get_title||
+--get-id|on|get_id||
+--get-thumbnail|on|get_thumb||
+--get-description|on|get_description||
+--get-duration|on|get_duration||
+--get-filename|on|get_filename||
+--get-format|on|get_format||
+--skip-download --no-download|on|skip||Write the extra files but not the video
+--no-simulate|on|no_simulate||Download even when something is printed
+--no-quiet|off|quiet||
+--no-warnings|on|no_warnings||Hide warnings
+--progress|on|progress||Show progress even with -q
+--no-progress|on|no_progress||
+--newline|on|newline||Print each progress update on its own line
+--progress-template|many|progress_text|[TYPE:]TEMPLATE|Your own progress line, using %(progress._percent_str)s and so on
+--progress-delta|one|progress_delta|SECONDS|Time between progress updates
+--console-title|on|console||Show progress in the terminal's title
+--color|many|color|[STREAM:]WHEN|always, auto, never or no_color
+--no-colors --no-colours|on|no_colors||
+--dump-pages|on|dump_pages||
+--write-pages|on|write_pages||Save every page fetched into the current folder
+--print-traffic|on|traffic||Show the requests made
+# Network
+-N --concurrent-fragments|one|parallel|N|Pieces downloaded at the same time; 4 by default
+--limit-rate --rate-limit|one|rate|RATE|Highest speed, such as 50K or 4.2M
+--throttled-rate|one|throttled|RATE|Below this speed, get a fresh link
+-R --retries|one|retries|N|Tries per download: a number or infinite; 10 by default
+--file-access-retries|one|file_retries|N|
+--fragment-retries|one|fragment_retries|N|Tries per piece
+--extractor-retries|one|page_retries|N|Tries per page; 3 by default
+--retry-sleep|many|retry_sleep|[TYPE:]TIME|Pause between tries: 5, linear=1:10:2 or exp=1:20
+--skip-unavailable-fragments --no-abort-on-unavailable-fragments|off|strict||
+--abort-on-unavailable-fragments --no-skip-unavailable-fragments|on|strict||Stop when a piece of a stream is missing
+--keep-fragments|on|keep_parts||Keep the pieces after joining them
+--no-keep-fragments|off|keep_parts||
+--http-chunk-size|one|chunk|SIZE|Size of the pieces; 10M by default
+--buffer-size|one|buffer|SIZE|
+--resize-buffer --no-resize-buffer|on|resize||
+--hls-use-mpegts|on|mpegts||Save HLS streams as MPEG-TS, playable while recording
+--no-hls-use-mpegts|off|mpegts||
+--downloader --external-downloader|many|tool|[PROTO:]NAME|Download with aria2c, wget, axel or ffmpeg
+--downloader-args --external-downloader-args|many|tool_args|NAME:ARGS|Extra options for it
+--proxy|one|proxy|URL|Use this proxy, such as socks5://127.0.0.1:1080
+--socket-timeout|one|timeout|SECONDS|Give up on a silent server after this long
+--source-address|one|bind|IP|Connect from this address
+-4 --force-ipv4|is 4|ip||Use IPv4
+-6 --force-ipv6|is 6|ip||Use IPv6
+--sleep-requests|one|sleep_requests|SECONDS|Pause between page requests
+--sleep-interval --min-sleep-interval|one|sleep|SECONDS|Pause before each download
+--max-sleep-interval|one|sleep_max|SECONDS|Pause a random time up to this
+--sleep-subtitles|one|sleep_subs|SECONDS|Pause before each subtitle
+--add-headers --add-header|many|header|NAME:VALUE|Send an extra HTTP header
+--user-agent|one|agent|TEXT|
+--referer|one|referer|URL|
+--no-check-certificates|on|insecure||Accept invalid certificates
+--prefer-insecure --prefer-unsecure|on|http||
+--legacy-server-connect|on|legacy||Allow old, unsafe TLS renegotiation
+--client-certificate|one|cert|FILE|
+--client-certificate-key|one|cert_key|FILE|
+--client-certificate-password|one|cert_pass|PASSWORD|
+# Logins and YouTube
+--cookies|one|cookies|FILE|Use the logins in a cookies.txt file
+--no-cookies|none|cookies||
+--no-cookies-from-browser|none|browser||
+-n --netrc|on|netrc||
+--mark-watched|on|watched||Add downloaded videos to your watch history
+--no-mark-watched|off|watched||
+--extractor-args|many|site_args|youtube:ARGS|YouTube settings: player_client, skip, player_skip, comment_sort, max_comments, po_token, lang and others
+--js-runtimes|many|js|RUNTIME[:PATH]|What runs YouTube's scripts: built-in, bun, deno or node
+--no-js-runtimes|is no|js||
+--enable-file-urls|on|file_urls||
+--ignore-dynamic-mpd --no-allow-dynamic-mpd|on|no_dash||
+--allow-dynamic-mpd --no-ignore-dynamic-mpd|off|no_dash||
+--hls-split-discontinuity|on|hls_split||
+--no-hls-split-discontinuity|off|hls_split||
+# General
+-i --ignore-errors|is all|errors||Go on after failures, and count failed conversions as success
+--no-abort-on-error|is downloads|errors||
+--abort-on-error --no-ignore-errors|is none|errors||Stop at the first failure
+--ignore-config --no-config|on|no_config||Don't read config files
+--config-locations|many|config|PATH|Read this config file too; - reads standard input
+--no-config-locations|none|config||
+--alias|two|alias|NAMES OPTIONS|Make your own option, such as --alias small '-r 480'
+--list-extractors|on|sites||List the supported sites
+--compat-options|many|compat|NAMES|
+"
+
+/// Options of other programs that bdlp leaves out, and why.
+priv const LEFT_OUT: str = r"-U --update --no-update --update-to|bdlp doesn't update itself; build a newer one
+-u --username -p --password -2 --twofactor --video-password --netrc-location --netrc-cmd|YouTube doesn't take passwords from programs. Log in with your browser and use -b
+--ap-mso --ap-username --ap-password --ap-list-mso|there are no TV-provider logins on YouTube
+--plugin-dirs --no-plugin-dirs --use-postprocessor --remote-components --no-remote-components|bdlp has no plugins
+--impersonate --list-impersonate-targets|bdlp can't pose as a browser's TLS stack
+--use-extractors --ies --force-generic-extractor --extractor-descriptions|bdlp picks the site from the URL
+--geo-verification-proxy --geo-bypass --no-geo-bypass --geo-bypass-country --geo-bypass-ip-block --xff|this does nothing on YouTube. Use --proxy
+--allow-unplayable-formats --no-allow-unplayable-formats|DRM-protected formats can't be played, so they aren't downloaded
+--encoding --bidi-workaround --list-formats-old --no-list-formats-as-table --list-formats-as-table --hls-prefer-native --hls-prefer-ffmpeg --load-pages --test|this one was dropped as obsolete
+"
+
+priv const PRESETS: str = r"mp3|-f ba[acodec^=mp3]/ba/b -x --audio-format mp3
+aac|-f ba[acodec^=aac]/ba[acodec^=mp4a.40.]/ba/b -x --audio-format aac
+mp4|--merge-output-format mp4 --remux-video mp4 -S vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac
+mkv|--merge-output-format mkv --remux-video mkv
+sleep|--sleep-subtitles 5 --sleep-requests 0.75 --sleep-interval 10 --max-sleep-interval 20
+"
+
+priv struct Opt { names: Vec<str>, kind: str, key: str, value: str, help: str }
+
+/// What the person asked for.
+pub struct Options { vals: Map<str, Vec<str>>, urls: Vec<str>, aliases: Vec<(str, str)> }
+
+pub fn Options.new() -> Options { Options { vals: Map.new(), urls: [], aliases: [] } }
+pub fn Options.has(o: Options, key: str) -> bool { o.vals.contains(key) }
+/// The last value given, or `""`.
+pub fn Options.get(o: Options, key: str) -> str {
+    let .Some(v) = o.vals.get_view(key) else { return "" }
+    if v.len() == 0 { "" } else { v[v.len() - 1].clone() }
+}
+pub fn Options.all(o: Options, key: str) -> Vec<str> { o.vals.lookup(key) ?? [] }
+pub fn Options.set(mut o: Options, key: str, value: str) { o.vals.insert(key.clone(), [value.clone()]) }
+/// The number given, or `usual`.
+pub fn Options.num(o: Options, key: str, usual: f64) -> f64 fails { Oops } {
+    if !o.has(key) { return usual }
+    let t = o.get(key)
+    if t == "infinite" || t == "inf" { return 1.0e18 }
+    let n = number(t) ?? fail oops("${flag_of(key)} takes a number, not \"$t\"")
+    if n < 0.0 { fail oops("${flag_of(key)} can't be negative") }
+    n
+}
+pub fn Options.size(o: Options, key: str) -> Option<f64> fails { Oops } {
+    if !o.has(key) { return .None }
+    .Some(byte_count(o.get(key)) ?? fail oops("${flag_of(key)} takes a size such as 50K or 4.2M, not \"${o.get(key)}\""))
+}
+
+priv fn opt_table() -> Vec<Opt> {
+    let out: Vec<Opt> = []
+    for line in TABLE.split("\n") {
+        let f = line.split("|")
+        if f.len() < 5 { continue }
+        out.push(Opt { names: f[0].split(" "), kind: f[1].clone(), key: f[2].clone(), value: f[3].clone(), help: f[4].clone() })
+    }
+    out
+}
+/// The long name behind a key, for messages.
+pub fn flag_of(key: str) -> str {
+    for o in opt_table() { if o.key == key { return o.names[o.names.len() - 1].clone() } }
+    key.clone()
+}
+
+/// Splits `TYPE:value` when TYPE is one of `types` (commas join several). Else the type is `usual`.
+pub fn typed(s: str, types: str, usual: str) -> (Vec<str>, str) {
+    let .Some(at) = s.find_sub_in(0, s.len(), ":") else { return ([usual.clone()], s.clone()) }
+    let names = std.text.ascii_lower_str(cut(s, 0, at)).split(",")
+    for n in names { if n == "" || !types.contains(" $n ") { return ([usual.clone()], s.clone()) } }
+    (names, cut(s, at + 1, s.len()))
+}
+
+/// Splits a line the way a shell does, with quotes, backslashes and # comments.
+pub fn shell_words(s: str) -> Vec<str> fails { Oops } {
+    let out: Vec<str> = []
+    let word: str = ""
+    let open = false
+    let quote: u32 = 0
+    let cs = chars(s)
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if quote == '"' && c == '\\' && i + 1 < cs.len() && (cs[i + 1] == '"' || cs[i + 1] == '\\') { i = i + 1; std.text.push_scalar(mut word, cs[i]) }
+            else { std.text.push_scalar(mut word, c) }
+        }
+        else if c == '"' || c == '\'' { quote = c; open = true }
+        else if c == '\\' && i + 1 < cs.len() { i = i + 1; open = true; std.text.push_scalar(mut word, cs[i]) }
+        else if c == ' ' || c == 9 || c == 10 || c == 13 {
+            if open { out.push(word); word = ""; open = false }
+        }
+        else if c == '#' && !open { while i < cs.len() && cs[i] != 10 { i = i + 1 } }
+        else { open = true; std.text.push_scalar(mut word, c) }
+        i = i + 1
+    }
+    if quote != 0 { fail oops("a quote is never closed in: $s") }
+    if open { out.push(word) }
+    out
+}
+
+priv fn find_opt(ts: Vec<Opt>, name: str) -> u64 fails { Oops } {
+    for i in 0..ts.len() { if ts[i].names.contains(name) { return i } }
+    for line in LEFT_OUT.split("\n") {
+        let f = line.split("|")
+        if f.len() == 2 && f[0].split(" ").contains(name) { fail oops("$name: ${f[1]}") }
+    }
+    // An unmistakable beginning of a long name will do.
+    if name.starts_with("--") {
+        let hits: Vec<u64> = []
+        let names: Vec<str> = []
+        for i in 0..ts.len() {
+            for n in ts[i].names { if n.starts_with(name) { if !hits.contains(i) { hits.push(i) }; names.push(n.clone()) } }
+        }
+        if hits.len() == 1 { return hits[0] }
+        if hits.len() > 1 { fail oops("$name could be ${std.text.join(names, ", ")}") }
+        let best = ""
+        let close: u64 = 4
+        for t in ts { for n in t.names {
+            if std.text.damerau_levenshtein(n, name, 3) is .Some(d) && d < close { close = d; best = n.clone() }
+        } }
+        if best != "" { fail oops("there is no $name. Did you mean $best?") }
+    }
+    fail oops("there is no option $name. bdlp --help lists them")
+}
+
+/// Reads `args` into `o`. Later ones win.
+pub fn Options.read(mut o: Options, given: Vec<str>, depth: u64) fails { Oops } {
+    let args = given.clone()
+    if depth > 100 { fail oops("an --alias keeps calling itself") }
+    let ts = opt_table()
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1
+        if plain || !a.starts_with("-") || a == "-" { o.urls.push(a); continue }
+        if a == "--" { plain = true; continue }
+        let name = a.clone()
+        let glued: Option<str> = .None
+        let more = ""
+        if a.starts_with("--") {
+            if a.find_sub_in(0, a.len(), "=") is .Some(at) { name = cut(a, 0, at); glued = .Some(cut(a, at + 1, a.len())) }
+        } else if a.len() > 2 {
+            name = cut(a, 0, 2)
+            more = cut(a, 2, a.len())
+        }
+        let alias: Option<u64> = .None
+        for k in 0..o.aliases.len() { if o.aliases[k].0 == name { alias = .Some(k) } }
+        if alias is .Some(k) {
+            let line = o.aliases[k].1.clone()
+            let slots: u64 = 0
+            while line.contains("{$slots}") { slots = slots + 1 }
+            if slots == 0 && line.contains("{}") { slots = std.text.count(line, "{}") }
+            for s in 0..slots {
+                let v: str = if s == 0 && glued is .Some(g) { g } else { if i >= args.len() { fail oops("$name needs $slots values") }; i = i + 1; args[i - 1].clone() }
+                if line.contains("{$s}") { line = line.replace("{$s}", v) }
+                else if line.find_sub_in(0, line.len(), "{}") is .Some(p) { line = "${cut(line, 0, p)}$v${cut(line, p + 2, line.len())}" }
+            }
+            o.read(shell_words(line)?, depth + 1)?
+            if more != "" { args = with_first(args, i, "-$more") }
+            continue
+        }
+        let t = ts[find_opt(ts, name)?].clone()
+        let takes: u64 = match t.kind { "one" | "many" => 1, "two" => 2, "three" => 3, _ => 0 }
+        if takes == 0 {
+            if glued is .Some(_) { fail oops("$name doesn't take a value") }
+            if more != "" { args = with_first(args, i, "-$more") }
+            match t.kind {
+                "on" => o.set(t.key, "1")
+                "off" | "none" => { let _ = o.vals.shift_remove(t.key) }
+                _ => o.set(t.key, cut(t.kind, 3, t.kind.len()))
+            }
+            if t.key == "extract" || t.key == "audio" { o.set("audio_only", "1") }
+            continue
+        }
+        let vals: Vec<str> = []
+        if more != "" { glued = .Some(if more.starts_with("=") { cut(more, 1, more.len()) } else { more }) }
+        if glued is .Some(g) { vals.push(g) }
+        while vals.len() < takes {
+            if i >= args.len() { fail oops("$name needs ${if takes > 1 { "$takes values" } else { "a value" }}: ${t.value}") }
+            vals.push(args[i].clone())
+            i = i + 1
+        }
+        if t.key == "alias" {
+            for n in vals[0].split(",") {
+                let as_name = if n.starts_with("-") { n.clone() } else if n.len() == 1 { "-$n" } else { "--$n" }
+                o.aliases.push((as_name, vals[1].clone()))
+            }
+            continue
+        }
+        if t.key == "preset" {
+            let found = false
+            for line in PRESETS.split("\n") {
+                let p = line.split("|")
+                if p.len() == 2 && p[0] == vals[0] { found = true; o.read(p[1].split(" "), depth + 1)? }
+            }
+            if !found { fail oops("there is no preset \"${vals[0]}\". There are mp3, aac, mp4, mkv and sleep") }
+            continue
+        }
+        if t.key == "height" && !(digits(vals[0]) is .Some(_)) { fail oops("$name takes a height such as 1080, not \"${vals[0]}\". To limit the speed, use --limit-rate") }
+        if takes == 1 && t.kind == "one" { o.set(t.key, vals[0]); continue }
+        let had = o.all(t.key)
+        // Several values travel together as one item.
+        had.push(std.text.join(vals, "\x1f"))
+        o.vals.insert(t.key.clone(), had)
+    }
+}
+priv fn with_first(args: Vec<str>, at: u64, extra: str) -> Vec<str> {
+    let out: Vec<str> = args.slice(0, at)
+    out.push(extra.clone())
+    for i in at..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+pub fn help_text() -> str {
+    let out: str = "bdlp: download from YouTube, with Vimeo and plain media links on the side\n\nUsage: bdlp [options] URL...\n"
+    for line in TABLE.split("\n") {
+        if line.starts_with("# ") { out.push("\n${cut(line, 2, line.len())}\n"); continue }
+        let f = line.split("|")
+        if f.len() < 5 || f[4] == "" { continue }
+        let names = f[0].split(" ")
+        let left = if names.len() > 1 && names[0].len() == 2 { "${names[0]}, ${names[1]}" } else { "    ${names[0]}" }
+        if f[3] != "" { left = "$left ${f[3]}" }
+        left = "  $left"
+        if left.len() > 34 { out.push("$left\n"); left = "" }
+        let at: u64 = 0
+        let room: str = pad(left, 36, true, " ")
+        for w in f[4].split(" ") {
+            if at > 0 && at + w.len() > 62 { out.push("${room.trim_end()}\n"); room = " ".repeat(36); at = 0 }
+            room.push(if at > 0 { " $w" } else { w })
+            at = at + w.len() + 1
+        }
+        out.push("${room.trim_end()}\n")
+    }
+    out.push("\nTemplates, formats, filters and dates are explained in the README.\nSettings can live in ${if on_windows() { "%APPDATA%\\bdlp\\config" } else { "~/.config/bdlp/config" }}, one option per line.\n")
+    out
+}
+
+/// Reads config files, then the command line.
+pub fn load_options(args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Oops } {
+    let cli = Options.new()
+    cli.read(args, 0)?
+    let all: Vec<str> = []
+    if !cli.has("no_config") {
+        let base = if on_windows() { slashed(std.sys.Env.var("APPDATA") ?? "") } else { std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${home()}/.config" }
+        let user: Vec<str> = []
+        for p in ["$base/bdlp/config", "$base/bdlp.conf"] {
+            if user.len() == 0 && (std.sys.Fs.exists(p) ?? false) { user = config_words(p, 0)? }
+        }
+        // A config can say --ignore-config to keep the system-wide one out.
+        if !user.contains("--ignore-config") && !user.contains("--no-config") && !on_windows() && (std.sys.Fs.exists("/etc/bdlp.conf") ?? false) { all = config_words("/etc/bdlp.conf", 0)? }
+        all.append_move(user)
+    }
+    for p in cli.all("config") { all.append_move(config_words(p, 0)?) }
+    if all.len() == 0 { return cli }
+    all.append_cloned(args)
+    let o = Options.new()
+    o.read(all, 0)?
+    o
+}
+priv fn config_words(path: str, depth: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Oops } {
+    if depth > 10 { fail oops("config files keep including each other at $path") }
+    let text = if path == "-" { read_stdin()? } else {
+        let p = expand_env(path)
+        let st = std.sys.Fs.stat(p) catch { e => fail oops("can't read the config $p: $e") }
+        if st.kind == std.sys.FileKind.Dir { p = "$p/bdlp.conf" }
+        std.sys.Fs.read_text(p) catch { _ => fail oops("can't read the config $p") }
+    }
+    let words = shell_words(text)?
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        // `--config-locations` inside a config is relative to the current folder, like the rest.
+        if words[i] == "--config-locations" && i + 1 < words.len() { out.append_move(config_words(words[i + 1], depth + 1)?); i = i + 2; continue }
+        out.push(words[i].clone())
+        i = i + 1
+    }
+    out
+}
+pub fn read_stdin() -> str needs { std.sys.Stdio } fails { Oops } {
+    let b = std.sys.Stdio.read_all_bytes(67_108_864) catch { _ => fail oops("can't read standard input") }
+    std.text.from_utf8_lossy(b.view_of())
+}

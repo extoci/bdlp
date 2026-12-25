@@ -1,0 +1,172 @@
+/// What is known about a video, a format or a playlist: named JSON values, kept in order.
+/// The names are the ones yt-dlp's templates and filters use, so those keep working.
+namespace bdlp
+
+pub struct Info { m: Map<str, std.json.Value> }
+
+pub fn vstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+pub fn vint(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn vbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn vlist(move xs: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: move xs.items } }
+pub fn vstrs(xs: Vec<str>) -> std.json.Value { vlist(xs.map { x => vstr(x) }) }
+/// Whole numbers stay whole: `12`, not `12.0`.
+pub fn vnum(x: f64) -> std.json.Value {
+    if x == x.floor() && x.abs() < 9.0e15 { std.json.Value.from_i64(x.to_i64()) } else { std.json.Value.from_f64(x) }
+}
+
+pub fn Info.new() -> Info { Info { m: Map.new() } }
+
+pub fn Info.from(v: std.json.Value) -> Info {
+    let i = Info.new()
+    if v is .Object { keys, values } {
+        for k in 0..keys.len() { i.m.insert(keys[k].clone(), values[k].clone()) }
+    }
+    i
+}
+
+pub fn Info.value(i: Info) -> std.json.Value {
+    let o = std.json.object()
+    i.m.for_each({ k, v => o.push(k, v.clone()) })
+    std.json.ObjectBuilder.finish(move o)
+}
+
+pub fn Info.get(i: Info, key: str) -> Option<view std.json.Value> {
+    let .Some(v) = i.m.get_view(key) else { return .None }
+    if v.is_null() { .None } else { .Some(v) }
+}
+pub fn Info.has(i: Info, key: str) -> bool { i.get(key) is .Some(_) }
+
+/// Text, or `""`. Numbers come back as their digits.
+pub fn Info.str(i: Info, key: str) -> str {
+    let .Some(v) = i.get(key) else { return "" }
+    match v { .Str(s) => s.clone(), .Number(n) => n.text.clone(), _ => "" }
+}
+pub fn Info.num(i: Info, key: str) -> Option<f64> {
+    let .Some(v) = i.get(key) else { return .None }
+    match v { .Str(s) => number(s), _ => v.as_f64() }
+}
+/// A whole number, or 0.
+pub fn Info.int(i: Info, key: str) -> u64 {
+    let x = i.num(key) ?? 0.0
+    if x > 0.0 { x.to_u64() } else { 0 }
+}
+pub fn Info.on(i: Info, key: str) -> bool {
+    let .Some(v) = i.get(key) else { return false }
+    v.as_bool() ?? false
+}
+
+pub fn Info.put(mut i: Info, key: str, move v: std.json.Value) { i.m.insert(key.clone(), v) }
+/// Sets text, unless there is none.
+pub fn Info.text(mut i: Info, key: str, s: str) { if s != "" { i.put(key, vstr(s)) } }
+/// Sets a number, unless it is 0.
+pub fn Info.count(mut i: Info, key: str, n: u64) { if n > 0 { i.put(key, vint(n)) } }
+pub fn Info.drop(mut i: Info, key: str) { let _ = i.m.shift_remove(key) }
+/// Takes `key` from `other`, if it's there.
+pub fn Info.also(mut i: Info, other: Info, key: str) { if other.get(key) is .Some(v) { i.m.insert(key.clone(), v.to_owned()) } }
+/// Takes everything from `more` that isn't here yet.
+pub fn Info.fill(mut i: Info, more: Info) {
+    more.m.for_each({ k, v => if !i.has(k) { i.m.insert(k.clone(), v.clone()) } })
+}
+
+/// An owned piece of `s`, by bytes.
+pub fn cut(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.clone()
+}
+
+/// `s` as a decimal number, signs and fractions allowed.
+pub fn number(s: str) -> Option<f64> {
+    let t: str = s.trim()
+    if t.len() == 0 { return .None }
+    let b: [u8] = t
+    if !(std.text.is_ascii_digit(b[0]) || b[0] == '-' || b[0] == '+' || b[0] == '.') { return .None }
+    let x = std.num.parse_f64(t) catch { _ => return .None }
+    .Some(x)
+}
+
+/// Splits `12.5 MiB` into its number and what follows.
+priv fn leading_number(s: str) -> Option<(f64, str)> {
+    let b: [u8] = s
+    let end: u64 = 0
+    while end < b.len() && std.text.is_ascii_digit(b[end]) { end = end + 1 }
+    if end == 0 { return .None }
+    if end + 1 < b.len() && (b[end] == '.' || b[end] == ',') && std.text.is_ascii_digit(b[end + 1]) {
+        end = end + 1
+        while end < b.len() && std.text.is_ascii_digit(b[end]) { end = end + 1 }
+    }
+    let .Some(n) = number(cut(s, 0, end).replace(",", ".")) else { return .None }
+    .Some((n, cut(s, end, s.len()).trim_start()))
+}
+
+/// A size with a unit: `50MB` is 50,000,000 bytes, `50MiB` is 52,428,800.
+pub fn file_size(s: str) -> Option<f64> {
+    let .Some(p) = leading_number(s) else { return .None }
+    let b: [u8] = p.1
+    let end: u64 = 0
+    while end < b.len() && is_word(b[end]) { end = end + 1 }
+    let unit = cut(p.1, 0, end)
+    if unit == "B" || unit == "b" || unit == "bytes" { return .Some(p.0) }
+    if unit.len() < 2 || unit.len() > 3 { return .None }
+    let letter = std.text.ascii_upper_str(cut(unit, 0, 1))
+    let .Some(power) = "KMGTPEZY".find_sub_in(0, 8, letter) else { return .None }
+    let tail = cut(unit, 1, unit.len())
+    let base = match tail {
+        "iB" => if cut(unit, 0, 1) == letter { 1024.0 } else { return .None }
+        "B" => if cut(unit, 0, 1) == letter { 1000.0 } else { 1024.0 }
+        "b" => 1000.0
+        _ => return .None
+    }
+    let n = p.0
+    for _ in 0..power + 1 { n = n * base }
+    .Some(n.round_ties_even())
+}
+
+/// `50K`, `4.2M` or plain bytes, counting in 1024s: rates and buffer sizes.
+pub fn byte_count(s: str) -> Option<f64> {
+    let .Some(p) = leading_number(s) else { return .None }
+    if p.1 == "" { return .Some(p.0.round_ties_even()) }
+    if p.1.len() != 1 { return .None }
+    let .Some(power) = "KMGTPEZY".find_sub_in(0, 8, std.text.ascii_upper_str(p.1)) else { return .None }
+    let n = p.0
+    for _ in 0..power + 1 { n = n * 1024.0 }
+    .Some(n.round_ties_even())
+}
+
+/// `1:02:03`, `90`, `1h30m`, `2 minutes` or `PT3M` in seconds.
+pub fn duration_text(s: str) -> Option<f64> {
+    let t: str = s.trim()
+    if t == "" { return .None }
+    let clock = rx("^(?:(?:(?:([0-9]+):)?([0-9]+):)?([0-9]+):)?([0-9]+)([.:][0-9]+)?Z?$") catch { _ => return .None }
+    if clock.captures(t) is .Some(c) {
+        let secs = rx_group(c, t, 4)
+        if rx_group(c, t, 3) == "" || secs.len() <= 2 {
+            return .Some(sum_parts(rx_group(c, t, 1), rx_group(c, t, 2), rx_group(c, t, 3), secs, rx_group(c, t, 5)))
+        }
+    }
+    let words = rx("(?i)^(?:P?(?:[0-9]+\\s*y(?:ears?)?,?\\s*)?(?:[0-9]+\\s*m(?:onths?)?,?\\s*)?(?:[0-9]+\\s*w(?:eeks?)?,?\\s*)?(?:([0-9]+)\\s*d(?:ays?)?,?\\s*)?T)?(?:([0-9]+)\\s*h(?:(?:ou)?rs?)?,?\\s*)?(?:([0-9]+)\\s*m(?:in(?:ute)?s?)?,?\\s*)?(?:([0-9]+)(\\.[0-9]+)?\\s*s(?:ec(?:ond)?s?)?\\s*)?Z?$") catch { _ => return .None }
+    if words.captures(t) is .Some(c) {
+        return .Some(sum_parts(rx_group(c, t, 1), rx_group(c, t, 2), rx_group(c, t, 3), rx_group(c, t, 4), rx_group(c, t, 5)))
+    }
+    let one = rx("(?i)^(?:([0-9.]+)\\s*(?:hours?)|([0-9.]+)\\s*(?:mins?\\.?|minutes?)\\s*)Z?$") catch { _ => return .None }
+    if one.captures(t) is .Some(c) { return .Some(sum_parts("", rx_group(c, t, 1), rx_group(c, t, 2), "", "")) }
+    .None
+}
+priv fn sum_parts(d: str, h: str, m: str, s: str, frac: str) -> f64 {
+    (number(d) ?? 0.0) * 86400.0 + (number(h) ?? 0.0) * 3600.0 + (number(m) ?? 0.0) * 60.0 + (number(s) ?? 0.0) + (number("0${frac.replace(":", ".")}") ?? 0.0)
+}
+
+/// `1.2M views`, `12,345` or `No views` as a number.
+pub fn count_text(s: str) -> Option<u64> {
+    if std.text.ascii_lower_str(s).starts_with("no ") { return .Some(0) }
+    let b: [u8] = s
+    let from: u64 = 0
+    while from < b.len() && !std.text.is_ascii_digit(b[from]) { from = from + 1 }
+    let end = from
+    while end < b.len() && (std.text.is_ascii_digit(b[end]) || b[end] == ',' || b[end] == '.') { end = end + 1 }
+    let .Some(n) = number(cut(s, from, end).replace(",", "")) else { return .None }
+    while end < b.len() && b[end] == ' ' { end = end + 1 }
+    let rest = std.text.ascii_lower_str(cut(s, end, s.len()))
+    let word = rest.split(" ")[0].clone()
+    let scale = if word == "k" || word == "thousand" { 1000.0 } else if word == "m" || word == "million" { 1_000_000.0 } else if word == "b" || word == "billion" { 1_000_000_000.0 } else { 1.0 }
+    .Some((n * scale).round().to_u64())
+}

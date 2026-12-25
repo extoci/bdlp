@@ -1,0 +1,222 @@
+/// Cookies from Chromium-family browsers, Helium and Ardia first.
+///
+/// Reads the profile's SQLite store with `bsqlite`, decrypts each value, and returns Netscape
+/// cookie lines for curl. Paths and key names come from the browsers' own sources:
+/// Helium: patches/helium/linux/change-chromium-branding.patch, macos/change-keychain-name.patch
+/// Ardia: engine/patches/chromium-safe-storage-name.patch, spec/cli.md
+namespace bdlp
+
+@derive(Eq)
+pub struct Browser {
+    name: str,
+    /// Folder holding the profiles, under the config (or data) home on Linux.
+    linux_dir: str,
+    /// Under ~/Library/Application Support.
+    mac_dir: str,
+    /// macOS Keychain service and account.
+    mac_service: str,
+    mac_account: str,
+    /// `application` attribute in the Secret Service, and the KWallet folder prefix.
+    linux_app: str,
+    kwallet: str,
+}
+
+pub fn browsers() -> Vec<Browser> {
+    [
+        // Neither Helium nor Ardia renames Chromium's Linux key, only the macOS one.
+        Browser { name: "helium", linux_dir: "net.imput.helium", mac_dir: "net.imput.helium", mac_service: "Helium Storage Key", mac_account: "Helium", linux_app: "chromium", kwallet: "Chromium" },
+        Browser { name: "ardia", linux_dir: "ardia-gpui/Chromium", mac_dir: "com.ardia.browser/Chromium", mac_service: "Ardia Safe Storage", mac_account: "Ardia", linux_app: "chromium", kwallet: "Chromium" },
+        Browser { name: "chromium", linux_dir: "chromium", mac_dir: "Chromium", mac_service: "Chromium Safe Storage", mac_account: "Chromium", linux_app: "chromium", kwallet: "Chromium" },
+        Browser { name: "chrome", linux_dir: "google-chrome", mac_dir: "Google/Chrome", mac_service: "Chrome Safe Storage", mac_account: "Chrome", linux_app: "chrome", kwallet: "Chrome" },
+        Browser { name: "brave", linux_dir: "BraveSoftware/Brave-Browser", mac_dir: "BraveSoftware/Brave-Browser", mac_service: "Brave Safe Storage", mac_account: "Brave", linux_app: "brave", kwallet: "Brave" },
+    ]
+}
+
+priv fn is_mac() -> bool { std.os.target() is .MacOs }
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? fallback.clone()
+}
+
+/// Where `b` keeps its profiles on this machine.
+pub fn Browser.root(b: Browser) -> str needs { std.sys.Env } {
+    let home = env_or("HOME", "")
+    if b.name == "ardia" && std.sys.Env.var_non_empty("ARDIA_DATA_DIR") is .Some(d) { return "$d/Chromium" }
+    if is_mac() { return "$home/Library/Application Support/${b.mac_dir}" }
+    if b.name == "ardia" { return "${env_or("XDG_DATA_HOME", "$home/.local/share")}/${b.linux_dir}" }
+    let config = env_or("XDG_CONFIG_HOME", "$home/.config")
+    if b.name == "helium" { config = env_or("HELIUM_CONFIG_HOME", config) }
+    "$config/${b.linux_dir}"
+}
+
+/// The cookie store of the profile folder `dir`, if it has one.
+priv fn store_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for leaf in ["Network/Cookies", "Cookies"] {
+        if std.sys.Fs.exists("$dir/$leaf") ?? false { return .Some("$dir/$leaf") }
+    }
+    .None
+}
+
+/// The store to read: the named profile's, or the one used last.
+priv fn find_store(b: Browser, profile: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Oops } {
+    let root = b.root()
+    let found: Vec<str> = []
+    let best = ""
+    let newest: i64 = -1
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => fail oops("no ${b.name} data at $root. Is it installed, and has it been opened?")
+    }
+    for e in entries {
+        let .Some(path) = store_in("$root/${e.name}") else { continue }
+        found.push(e.name.clone())
+        if profile.len() > 0 {
+            if e.name == profile || e.name == "Profile $profile" { return path }
+            continue
+        }
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if st.modified.ns > newest {
+            newest = st.modified.ns
+            best = path
+        }
+    }
+    if found.len() == 0 { fail oops("no cookies saved in $root") }
+    if profile.len() > 0 { fail oops("${b.name} has no profile \"$profile\". It has: ${std.text.join(found, ", ")}") }
+    best
+}
+
+/// Runs a key lookup tool and returns what it printed, without the trailing newline.
+priv fn ask(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if !(out.status is .Code { code: 0 }) { return .None }
+    let s: str = out.stdout.strip_suffix("\n") ?? out.stdout.clone()
+    if s.len() == 0 || std.text.ascii_lower_str(s).starts_with("failed to read") { .None } else { .Some(s) }
+}
+
+/// The browser's saved password, from Keychain, the Secret Service or KWallet.
+priv fn saved_password(b: Browser) -> Option<str> needs { std.sys.Process } {
+    if is_mac() { return ask("security", ["find-generic-password", "-w", "-a", b.mac_account.clone(), "-s", b.mac_service.clone()]) }
+    if ask("secret-tool", ["lookup", "application", b.linux_app.clone()]) is .Some(p) { return .Some(p) }
+    ask("kwallet-query", ["--read-password", "${b.kwallet} Safe Storage", "--folder", "${b.kwallet} Keys", "kdewallet"])
+}
+
+pub fn derive_key(password: str) -> Aes128 {
+    let rounds: u32 = if is_mac() { 1003 } else { 1 }
+    let key: Vec<u8> = std.crypto.pbkdf2_hmac_sha1(password, "saltysalt", rounds, 16) ?? Vec.filled(16, 0u8)
+    Aes128.new(key.view_of())
+}
+
+/// Decrypts one value. Since store version 24, SHA-256 of the host comes first, which also proves
+/// the key was right and that the value belongs to this host.
+pub fn open_value(k: Aes128, host_key: [u8], sealed: [u8], hashed: bool) -> Option<Vec<u8>> {
+    let iv: [u8; 16] = [32u8; 16]
+    let .Some(plain) = k.cbc_decrypt(iv, sealed) else { return .None }
+    if !hashed { return .Some(plain) }
+    if plain.len() < 32 { return .None }
+    let want = std.crypto.sha256(host_key)
+    for i in 0..32 { if plain[i] != want[i] { return .None } }
+    .Some(plain.view_of()[32..plain.len()].to_vec())
+}
+
+/// Chromium counts microseconds from 1601; Netscape files count seconds from 1970. 0 = session.
+pub fn unix_expiry(chrome_us: i64) -> i64 {
+    if chrome_us <= 0 { 0 } else { std.num.max(chrome_us / 1_000_000 - 11_644_473_600, 1) }
+}
+
+/// One Netscape cookie line, or `None` when a field would break the format.
+pub fn netscape(host_key: str, name: str, value: str, path: str, expires: i64, secure: bool) -> Option<str> {
+    for s in [host_key.clone(), name.clone(), value.clone(), path.clone()] {
+        let b: [u8] = s
+        for i in 0..b.len() { if b[i] < 32 { return .None } }
+    }
+    let sub = if host_key.starts_with(".") { "TRUE" } else { "FALSE" }
+    let sec = if secure { "TRUE" } else { "FALSE" }
+    .Some("$host_key\t$sub\t$path\t$sec\t$expires\t$name\t$value\n")
+}
+
+priv fn cell_bytes(r: bsqlite.OutRow, i: u64) -> Vec<u8> {
+    match r.vals[i] { .Text(t) => t.clone(), .Blob(b) => b.clone(), _ => [] }
+}
+priv fn cell_int(r: bsqlite.OutRow, i: u64) -> i64 {
+    match r.vals[i] { .Int(n) => n, _ => 0 }
+}
+priv fn text_of(v: Vec<u8>) -> str { std.text.from_utf8_lossy(v.view_of()) }
+
+/// All cookies of `spec` (`helium`, `ardia:work`, ...) as Netscape text.
+pub fn browser_cookies(spec: str, tmp: str, quiet: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Oops } {
+    let want = spec.split(":")[0].clone()
+    let profile: str = if spec.len() > want.len() { spec[want.len() + 1..spec.len()].clone() } else { "" }
+    let all = browsers()
+    let names: Vec<str> = all.map { b => b.name.clone() }
+    let .Some(b) = all.find({ b => b.name == std.text.ascii_lower_str(want) }) else {
+        fail oops("unknown browser \"$want\". Known: ${std.text.join(names, ", ")}")
+    }
+    if on_windows() { fail oops("bdlp can't read logins from browsers on Windows yet. Export them with a browser extension and use --cookies FILE") }
+    let store = find_store(b, profile)?
+
+    // The browser keeps its store locked while it runs, so read a copy, with the log of
+    // changes that aren't in the main file yet.
+    let copy = "$tmp/cookies.db"
+    std.sys.Fs.copy_file(store, copy) catch { e => fail oops("can't read $store: $e") }
+    for tail in ["-wal", "-journal"] {
+        if std.sys.Fs.exists("$store$tail") ?? false { std.sys.Fs.copy_file("$store$tail", "$copy$tail") catch { e => fail oops("can't read $store$tail: $e") } }
+    }
+    let version: i64 = 0
+    let rows: Vec<bsqlite.OutRow> = try {
+        let db = bsqlite.Database.open(copy)?
+        defer bsqlite.Database.close(move db)
+        let none: Vec<bsqlite.OwnedVal> = []
+        let meta = db.query_params("SELECT value FROM meta WHERE key = 'version'", none.view_of())?
+        if meta.rows.len() > 0 { version = (digits(text_of(cell_bytes(meta.rows[0], 0))) ?? cell_int(meta.rows[0], 0).to_u64()).to_i64() }
+        let got = db.query_params("SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure FROM cookies", none.view_of())?
+        got.rows
+    } catch { e => fail oops("can't read ${b.name}'s cookie store ($e)") }
+    for tail in ["", "-wal", "-journal"] { std.sys.Fs.remove("$copy$tail") catch { std.sys.IoError { .. } => () } }
+
+    let basic = derive_key(if is_mac() { "" } else { "peanuts" })
+    let empty = derive_key("")
+    let saved: Option<Aes128> = .None
+    let asked = false
+    let out: str = "# Netscape HTTP Cookie File\n"
+    let good: u64 = 0
+    let locked: u64 = 0
+    for r in rows {
+        let host_key = cell_bytes(r, 0)
+        let sealed = cell_bytes(r, 3)
+        let value: Option<Vec<u8>> = if sealed.len() == 0 { .Some(cell_bytes(r, 2)) } else if sealed.len() < 4 { .None } else {
+            let tag = std.text.from_utf8_lossy(sealed.view_of()[0..3])
+            let body = sealed.view_of()[3..sealed.len()]
+            let hashed = version >= 24
+            // v10 is the fixed key on Linux and the Keychain key on macOS; v11 is the keyring's.
+            if tag == "v11" || (tag == "v10" && is_mac()) {
+                if !asked {
+                    asked = true
+                    if saved_password(b) is .Some(p) { saved = .Some(derive_key(p)) }
+                }
+                let first: Option<Vec<u8>> = if saved is .Some(k) { open_value(k, host_key.view_of(), body, hashed) } else { .None }
+                if first is .Some(_) { first } else { open_value(empty, host_key.view_of(), body, hashed) }
+            } else if tag == "v10" {
+                let first = open_value(basic, host_key.view_of(), body, hashed)
+                if first is .Some(_) { first } else { open_value(empty, host_key.view_of(), body, hashed) }
+            } else { .None }
+        }
+        let .Some(v) = value else {
+            locked = locked + 1
+            continue
+        }
+        if netscape(text_of(host_key), text_of(cell_bytes(r, 1)), text_of(v), text_of(cell_bytes(r, 4)), unix_expiry(cell_int(r, 5)), cell_int(r, 6) != 0) is .Some(line) {
+            out.push(line)
+            good = good + 1
+        }
+    }
+    if locked > 0 {
+        let how = if asked && !(saved is .Some(_)) {
+            if is_mac() { "Keychain didn't give bdlp the key" } else { "its key is in your keyring: install secret-tool (libsecret-tools) and unlock the keyring" }
+        } else { "unknown encryption" }
+        if good == 0 { fail oops("couldn't decrypt any ${b.name} cookies: $how") }
+        std.sys.Stdio.eprintln("warning: skipped $locked ${b.name} cookies that wouldn't decrypt ($how)")
+    }
+    if !quiet { std.sys.Stdio.eprintln("Using $good cookies from ${b.name} ($store)") }
+    out
+}

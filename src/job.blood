@@ -1,0 +1,1434 @@
+/// From a URL to finished files: what happens to each video, in order.
+namespace bdlp
+
+/// The moments `--print`, `--exec` and `--parse-metadata` can name.
+pub const STAGES: str = " pre_process after_filter video before_dl post_process after_move after_video playlist "
+priv const LATE: [str; 5] = ["before_dl", "post_process", "after_move", "after_video", "playlist"]
+
+/// Everything that lasts for the whole run.
+pub struct Crew {
+    net: Net, tube: Tube, o: Options, tools: Option<Tools>,
+    /// `-o` and `-P` by kind of file.
+    names: Map<str, str>, paths: Map<str, str>,
+    archive: Set<str>,
+    /// Playlists being worked on, so that one inside itself doesn't loop.
+    lists: Set<str>,
+    /// `--print` and `--print-to-file` by moment: template, and file or empty.
+    prints: Vec<(str, str, str)>,
+    simulate: bool, listing: bool,
+    videos: u64 = 0, downloads: u64 = 0, failed: u64 = 0,
+    hinted: bool = false,
+}
+
+/// Stops everything, though nothing went wrong: a limit was reached.
+pub fn halt(msg: str) -> Oops { Oops { msg: msg.clone(), halt: true } }
+
+priv const KINDS: str = " default subtitle thumbnail description infojson link chapter pl_video pl_thumbnail pl_description pl_infojson "
+
+/// `{title}`-style names from bdlp 0.1, when a template has nothing newer in it.
+priv fn modern(t: str) -> str {
+    if t.contains("%(") { return t.clone() }
+    let out = t.clone()
+    for k in ["title", "id", "ext", "uploader", "height"] { out = out.replace("{$k}", "%($k)s") }
+    out.replace("{site}", "%(extractor)s")
+}
+
+pub fn Crew.open(move net: Net, move o: Options) -> Crew needs { std.sys.Host } fails { Oops } {
+    let names: Map<str, str> = Map.new()
+    names.insert("default", "%(title)s [%(id)s].%(ext)s")
+    names.insert("chapter", "%(title)s - %(section_number)03d %(section_title)s [%(id)s].%(ext)s")
+    if o.has("restrict") { names.insert("default", "%(title)s-[%(id)s].%(ext)s"); names.insert("chapter", "%(title)s-%(section_number)03d-%(section_title)s-[%(id)s].%(ext)s") }
+    if o.has("by_id") { names.insert("default", "%(id)s.%(ext)s") }
+    for raw in o.all("output") {
+        let p = typed(raw, KINDS, "default")
+        let t = slashed(modern(p.1))
+        if t.ends_with("/") { t.push("%(title)s [%(id)s].%(ext)s") }
+        else if t != "" && t != "-" && (std.sys.Fs.stat(expand_env(t)) catch { std.sys.IoError { .. } => std.sys.Stat { kind: std.sys.FileKind.File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }).kind == std.sys.FileKind.Dir { t.push("/%(title)s [%(id)s].%(ext)s") }
+        // Say now if the template can't work, not after the first download.
+        let _ = fill(t, Info.new(), Naming { file: true })?
+        for k in p.0 { names.insert(k.clone(), t.clone()) }
+    }
+    let paths: Map<str, str> = Map.new()
+    for raw in o.all("paths") { let p = typed(raw, "${KINDS}home temp ", "home"); for k in p.0 { paths.insert(k.clone(), expand_env(p.1.trim())) } }
+    let archive: Set<str> = Set.new()
+    let list = expand_env(o.get("archive"))
+    if list != "" && have(list) { for l in (std.sys.Fs.read_text(list) catch { _ => fail oops("can't read the archive $list") }).split("\n") { if l.trim() != "" { archive.insert(l.trim()) } } }
+    let prints: Vec<(str, str, str)> = []
+    let late = false
+    for raw in o.all("print") { let p = typed(raw, STAGES, "video"); for k in p.0 { prints.push((k.clone(), p.1.clone(), "")); if LATE.any({ x => x == k }) { late = true } } }
+    let pages = prints.len()
+    for raw in o.all("print_file") {
+        let two = raw.split("\x1f")
+        let p = typed(two[0], STAGES, "video")
+        for k in p.0 { prints.push((k.clone(), p.1.clone(), two[1].clone())) }
+    }
+    let listing = o.has("list_formats") || o.has("list_subs") || o.has("list_thumbs")
+    let getting = o.has("json") || o.has("json_one") || ["get_url", "get_title", "get_id", "get_thumb", "get_description", "get_duration", "get_filename", "get_format"].any({ k => o.has(k) })
+    let simulate = o.has("simulate") || (!o.has("no_simulate") && (listing || getting || (pages > 0 && !late)))
+    let tools = find_tools(net, o)?
+    let tube = Tube.new(net.clone(), o)?
+    // What only shows up at the very end otherwise.
+    for f in o.all("match") { if f != "-" { let _ = matches(f, Info.new(), "*")? } }
+    for f in o.all("break_match") { if f != "-" { let _ = matches(f, Info.new(), "*")? } }
+    let _ = sb_choice(o.all("sb_mark"), false)?
+    let _ = sb_choice(o.all("sb_remove"), true)?
+    let _ = slices("--remove-chapters", o.all("cut"), false)?
+    let _ = slices("--download-sections", o.all("sections"), true)?
+    if o.get("items") != "" { let _ = stretches(o.get("items"))? }
+    let _ = quality_opts("", o.get("audio_quality"))?
+    if o.get("audio_format") != "" { check_mapping("--audio-format", o.get("audio_format"), " best aac alac flac m4a mp3 opus vorbis wav ")? }
+    let videos = " avi flv mkv mov mp4 webm gif aiff alac flac m4a mka mp3 ogg opus wav aac vorbis "
+    if o.get("remux") != "" { check_mapping("--remux-video", o.get("remux"), videos)? }
+    if o.get("recode") != "" { check_mapping("--recode-video", o.get("recode"), videos)? }
+    if o.get("merge") != "" { check_mapping("--merge-output-format", o.get("merge"), " avi flv mkv mov mp4 webm ")? }
+    if o.get("convert_subs") != "" && o.get("convert_subs") != "none" { check_mapping("--convert-subs", o.get("convert_subs"), " ass lrc srt vtt ")? }
+    if o.get("convert_thumbs") != "" && o.get("convert_thumbs") != "none" { check_mapping("--convert-thumbnails", o.get("convert_thumbs"), " jpg png webp ")? }
+    if o.get("fixup") != "" && !" never ignore warn detect_or_warn force ".contains(" ${o.get("fixup")} ") { fail oops("--fixup takes never, warn, detect_or_warn or force") }
+    if o.get("concat") != "" && !" never always multi_video ".contains(" ${o.get("concat")} ") { fail oops("--concat-playlist takes never, always or multi_video") }
+    Crew { net, tube, o, tools, names, paths, archive, lists: Set.new(), prints, simulate, listing }
+}
+
+// Names.
+
+pub fn make_room(path: str) needs { std.sys.Fs } fails { Oops } {
+    let dir = dir_name(path)
+    if dir != "" { std.sys.Fs.make_dir_all(dir) catch { e => fail oops("can't make the folder $dir: $e") } }
+}
+pub fn Crew.naming(c: Crew) -> Naming {
+    Naming { na: if c.o.has("na") { c.o.get("na") } else { "NA" }, file: true, restrict: c.o.has("restrict"), unix: c.o.get("windows") == "no" }
+}
+/// Adds the counters that only the run knows.
+pub fn Crew.counted(c: Crew, i: Info) -> Info {
+    let o = i.clone()
+    o.put("autonumber", vint((digits(c.o.get("auto_start")) ?? 1) + c.downloads.saturating_sub(1)))
+    o.put("video_autonumber", vint(c.videos))
+    if digits(c.o.get("auto_size")) is .Some(n) { o.put("__autonumber_size", vint(n)) }
+    o
+}
+/// The file name for one kind of file, without `-P`. Empty when switched off with `-o KIND:`.
+priv fn Crew.leaf(c: Crew, kind: str, i: Info) -> str needs { std.sys.Host } fails { Oops } {
+    let usual = c.names.lookup("default") ?? ""
+    let t = c.names.lookup(kind) ?? usual
+    let name = fill(expand_env(t), c.counted(i), c.naming())?
+    if name == "" || name == "-" { return name }
+    let ext = i.str("ext")
+    let force: str = match kind { "description" | "pl_description" => "description", "infojson" | "pl_infojson" => "info.json", _ => "" }
+    if force != "" { name = with_ext(name, force, ext) }
+    let p = split_ext(name)
+    if digits(c.o.get("trim")) is .Some(n) && n > 0 {
+        let stem = base_name(p.0)
+        let dir = cut(p.0, 0, p.0.len() - stem.len())
+        name = "$dir${head_chars(stem, n)}${if p.1 == "" { "" } else { ".${p.1}" }}"
+    }
+    // Disks refuse names over 255 bytes, and temporary names need some room too.
+    let leaf = base_name(name)
+    if leaf.len() > 230 {
+        let q = split_ext(leaf)
+        let tail = if q.1 == "" || q.1.len() > 20 { "" } else { ".${q.1}" }
+        let stem = if tail == "" { leaf } else { q.0.clone() }
+        name = "${cut(name, 0, name.len() - base_name(name).len())}${cut(stem, 0, stem.floor_char_boundary(230 - tail.len())).trim_end()}$tail"
+    }
+    name
+}
+priv fn Crew.placed(c: Crew, kind: str, name: str) -> str {
+    if name == "" || name == "-" || is_absolute(name) { return name.clone() }
+    let dir = c.paths.lookup("home") ?? ""
+    let sub = c.paths.lookup(kind) ?? ""
+    if sub != "" { dir = if is_absolute(sub) || dir == "" { sub } else { "$dir/$sub" } }
+    while dir.len() > 1 && dir.ends_with("/") { dir = cut(dir, 0, dir.len() - 1) }
+    if dir == "" { name.clone() } else if dir == "/" { "/$name" } else { "$dir/$name" }
+}
+/// The path for one kind of file.
+pub fn Crew.name(c: Crew, kind: str, i: Info) -> str needs { std.sys.Host } fails { Oops } { c.placed(kind, c.leaf(kind, i)?) }
+
+// Printing.
+
+pub fn put_out(s: str) needs { std.sys.Host } { std.sys.Stdio.write_out(s) ?? () }
+
+/// `title,id` as a full template.
+priv fn print_template(t: str) -> str {
+    if rx_first("^((?:[A-Za-z0-9_.:,]|-[0-9]|\\{(?:[A-Za-z0-9_.:,]|-[0-9])+\\})+=?)$", t) == "" { return t.clone() }
+    let name = t.clone()
+    let kind = "s"
+    let dict = t.contains("{")
+    if t.starts_with("{") { name = ".$t"; kind = "j" }
+    let eq = name.ends_with("=")
+    if eq { name = cut(name, 0, name.len() - 1) }
+    let fields: Vec<str> = if dict { [name] } else { name.split(",") }
+    let lines: Vec<str> = fields.map { f => if eq { "$f = %($f)#j" } else { "%($f)$kind" } }
+    std.text.join(lines, "\n")
+}
+/// The video with what only `--print` offers: tables and links.
+priv fn Crew.printable(c: Crew, i: Info) -> Info needs { std.sys.Host } fails { Oops } {
+    let p = c.counted(i)
+    if !p.has("filename") { p.put("filename", vstr(c.name("default", i)?)) }
+    if i.has("requested_formats") { let u: Vec<str> = parts_of(i).map { f => f.str("url") }; p.put("urls", vstr(std.text.join(u, "\n"))) } else if i.has("url") { p.put("urls", vstr(i.str("url"))) }
+    p.text("formats_table", format_table(formats_of(i), i.num("duration") ?? 0.0))
+    p.text("thumbnails_table", thumb_table(i))
+    p.text("subtitles_table", sub_table(i, "subtitles"))
+    p.text("automatic_captions_table", sub_table(i, "automatic_captions"))
+    p
+}
+pub fn Crew.print_for(c: Crew, when: str, i: Info) needs { std.sys.Host } fails { Oops } {
+    if !c.prints.any({ p => p.0 == when }) { return }
+    let all = c.printable(i)?
+    for p in c.prints {
+        if p.0 != when { continue }
+        let text = "${fill(print_template(p.1), all, Naming { na: c.naming().na })?}\n"
+        if p.2 == "" { put_out(text); continue }
+        let file = c.placed("", fill(expand_env(p.2), all, c.naming())?)
+        make_room(file)?
+        let w = std.sys.Fs.open(file, .Append) catch { e => fail oops("can't write $file: $e") }
+        defer std.sys.Fs.close_quiet(move w)
+        std.sys.Fs.write_all(w, text) catch { e => fail disk(e) }
+    }
+}
+/// Everything `--print`, `--parse-metadata` and `--exec` do at one moment, with `mid` in between.
+priv fn Crew.stage(c: Crew, when: str, mut i: Info) needs { std.sys.Host } fails { Oops } {
+    if when != "video" { c.print_for(when, i)? }
+    c.meta(when, mut i)?
+}
+
+pub fn formats_of(i: Info) -> Vec<Info> {
+    let out: Vec<Info> = []
+    if i.get("formats") is .Some(.List { items }) { for k in 0..items.len() { out.push(Info.from(items[k])) } }
+    out
+}
+pub fn thumb_table(i: Info) -> str {
+    let rows: Vec<Vec<str>> = []
+    for t in list_of(i, "thumbnails") { rows.push([t.str("id"), if t.has("width") { t.str("width") } else { "unknown" }, if t.has("height") { t.str("height") } else { "unknown" }, t.str("url")]) }
+    if rows.len() == 0 { "" } else { grid(["ID", "WIDTH", "HEIGHT", "URL"], rows, false, true) }
+}
+pub fn list_of(i: Info, key: str) -> Vec<Info> { if i.get(key) is .Some(v) { all_at(v, "*").map { x => Info.from(x) } } else { [] } }
+pub fn sub_table(i: Info, key: str) -> str {
+    let rows: Vec<Vec<str>> = []
+    if i.get(key) is .Some(.Object { keys, values }) {
+        for k in 0..keys.len() {
+            let exts: Vec<str> = []
+            let names: Vec<str> = []
+            for f in all_at(values[k], "*") {
+                exts.push(jstr(f, "ext"))
+                let n = if jstr(f, "name") == "" { "unknown" } else { jstr(f, "name") }
+                names.push(n)
+            }
+            exts.reverse()
+            names.reverse()
+            if names.all({ n => n == names[0] }) { names = if names[0] == "unknown" { [] } else { [names[0].clone()] } }
+            rows.push([keys[k].clone(), std.text.join(names, ", "), std.text.join(exts, ", ")])
+        }
+    }
+    if rows.len() == 0 { "" } else { grid(["LANGUAGE", "NAME", "FORMATS"], rows, true, true) }
+}
+
+/// A video as JSON for people and other programs. `clean` leaves out what only this run needs.
+pub fn tidy_json(i: Info, clean: bool) -> std.json.Value {
+    let o = Info.new()
+    let v = i.value()
+    let out_keys = " requested_downloads requested_formats requested_subtitles requested_entries entries filepath _filename filename infojson_filename original_url playlist_autonumber "
+    if v is .Object { keys, values } {
+        for k in 0..keys.len() {
+            let key = keys[k].clone()
+            if key.starts_with("__") || key == "_problem" || key == "_open" { continue }
+            if clean && (values[k].is_null() || out_keys.contains(" $key ")) { continue }
+            o.put(key, if key == "formats" || key == "requested_formats" { vlist(all_at(values[k], "*").map { f => tidy_json(Info.from(f), false) }) } else { values[k].clone() })
+        }
+    }
+    o.value()
+}
+priv fn stamped(i: Info) -> Info needs { std.sys.Host } {
+    let o = i.clone()
+    if !o.has("epoch") { o.put("epoch", vsigned(now_secs())) }
+    if !o.has("_type") { o.put("_type", vstr("video")) }
+    let v = Info.new()
+    v.put("version", vstr(VERSION))
+    v.put("repository", vstr("bdlp"))
+    o.put("_version", v.value())
+    o
+}
+priv fn json_line(i: Info) -> str needs { std.sys.Host } { "${json_text(tidy_json(stamped(i), false), true, 0)}\n" }
+
+/// `-j`, `-g`, `--get-title` and `--print video:`.
+priv fn Crew.show(c: Crew, i: Info) needs { std.sys.Host } fails { Oops } {
+    c.print_for("video", i)?
+    let any = ["get_title", "get_id", "get_url", "get_thumb", "get_description", "get_filename", "get_duration", "get_format"].any({ k => c.o.has(k) })
+    if any {
+        let p = c.printable(i)?
+        for kv in ["get_title=title", "get_id=id", "get_url=urls", "get_thumb=thumbnail", "get_description=description", "get_filename=filename"] {
+            let k = kv.split("=")
+            if c.o.has(k[0]) && (p.has(k[1]) || (k[0] != "get_thumb" && k[0] != "get_description" && i.has("format"))) { put_out("${if p.has(k[1]) { p.str(k[1]) } else { "NA" }}\n") }
+        }
+        if c.o.has("get_duration") && p.num("duration") is .Some(d) { put_out("${span_text(d, ":")}\n") }
+        if c.o.has("get_format") && p.has("format") { put_out("${p.str("format")}\n") }
+    }
+    if c.o.has("json") || c.o.has("json_print") { put_out(json_line(i)) }
+}
+
+// Deciding what to skip.
+
+pub fn archive_id(i: Info) -> str {
+    let k = if i.str("extractor_key") != "" { i.str("extractor_key") } else { i.str("ie_key") }
+    if k == "" || i.str("id") == "" { "" } else { "${std.text.ascii_lower_str(k)} ${i.str("id")}" }
+}
+priv fn Crew.remember(mut c: Crew, i: Info) needs { std.sys.Host } fails { Oops } {
+    let file = expand_env(c.o.get("archive"))
+    let id = archive_id(i)
+    if file == "" || id == "" || c.archive.contains(id) { return }
+    make_room(file)?
+    let w = std.sys.Fs.open(file, .Append) catch { e => fail oops("can't add to the archive $file: $e") }
+    defer std.sys.Fs.close_quiet(move w)
+    std.sys.Fs.write_all(w, "$id\n") catch { e => fail disk(e) }
+    let _ = c.archive.insert(id)
+}
+priv fn ask_person(q: str) -> str needs { std.sys.Host } fails { Oops } {
+    std.sys.Stdio.write_err_bytes(q) ?? ()
+    let line = std.bytes.Bytes.new()
+    loop {
+        let one = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut one, 1) catch { e => fail oops("can't read your answer: $e") }
+        if n == 0 { if line.len() == 0 { fail Oops { msg: "no answer", stop: true } }; break }
+        if one.view_of()[0] == 10 { break }
+        line.push_bytes(one.view_of())
+    }
+    std.text.from_utf8_lossy(line.view_of()).trim()
+}
+/// Why this video isn't wanted, or `None`. `partial`: some fields may not be known yet.
+priv fn Crew.unwanted(c: Crew, i: Info, partial: bool) -> Option<str> needs { std.sys.Host } fails { Oops } {
+    let name = shown(if i.str("title") != "" { i.str("title") } else { i.str("id") })
+    let id = archive_id(i)
+    if id != "" && c.archive.contains(id) {
+        if c.o.has("break_existing") { fail halt("$name is already in the archive, so that's all") }
+        return .Some("$name is already in the archive")
+    }
+    if i.str("_type") == "url" && !(i.str("ie_key") == "Youtube" || i.str("ie_key") == "") { return .None }
+    let why = ""
+    let title = i.str("title")
+    if title != "" && c.o.get("match_title") != "" && !rx_in(rx("(?i)${c.o.get("match_title")}")?, title) { why = "$name doesn't match --match-title" }
+    if title != "" && c.o.get("reject_title") != "" && rx_in(rx("(?i)${c.o.get("reject_title")}")?, title) { why = "$name matches --reject-title" }
+    if why == "" && day_secs(i.str("upload_date")) is .Some(d) {
+        let day = floor_div(d, 86400)
+        let now = now_secs()
+        for k in ["date", "dateafter", "datebefore"] {
+            if !c.o.has(k) { continue }
+            let want = day_text(c.o.get(k), now) ?? fail oops("--$k takes a date like 20240131 or today-2weeks, not \"${c.o.get(k)}\"")
+            if (k == "date" && day != want) || (k == "dateafter" && day < want && !c.o.has("date")) || (k == "datebefore" && day > want && !c.o.has("date")) { why = "$name is from ${i.str("upload_date")}, outside the dates you asked for" }
+        }
+    }
+    if why == "" && i.num("view_count") is .Some(v) {
+        if v < c.o.num("min_views", 0.0)? { why = "$name doesn't have enough views" }
+        if v > c.o.num("max_views", 1.0e18)? { why = "$name has too many views" }
+    }
+    if why == "" && c.o.has("age") && i.num("age_limit") is .Some(a) && a > c.o.num("age", 0.0)? { why = "$name has an age limit of ${i.str("age_limit")}" }
+    if why == "" {
+        let miss = if partial { if i.has("formats") || i.has("extractor") { FORMAT_FIELDS } else { "*" } } else { "" }
+        // The entries of a list only show some fields; those can't count against them.
+        if i.str("_type").starts_with("url") { miss = "*" }
+        let stops = c.o.all("break_match")
+        let talk = false
+        let fs: Vec<str> = []
+        for f in c.o.all("match") { if f == "-" { talk = true } else { fs.push(f.clone()) } }
+        if stops.len() > 0 {
+            let ok = false
+            for f in stops { if f == "-" { talk = true; ok = true } else if matches(f, i, miss)? { ok = true } }
+            if !ok { fail halt("$name doesn't pass --break-match-filters, so that's all") }
+        }
+        if fs.len() > 0 {
+            let ok = false
+            for f in fs { if matches(f, i, miss)? { ok = true } }
+            if !ok { why = "$name doesn't pass the filter (${std.text.join(fs, " | ")})" }
+        }
+        if why == "" && talk && !partial {
+            let a = std.text.ascii_lower_str(ask_person("Download \"$name\"? (Y/n) ")?)
+            if a.starts_with("n") { why = "$name: skipped" }
+        }
+    }
+    if why == "" { return .None }
+    if c.o.has("break_reject") { fail halt("$why, so that's all") }
+    .Some(why)
+}
+
+// One video.
+
+priv fn sorted_thumbs(i: Info) -> Vec<Info> {
+    let ts = list_of(i, "thumbnails")
+    if ts.len() == 0 && i.str("thumbnail") != "" { let t = Info.new(); t.put("url", vstr(i.str("thumbnail"))); ts.push(t) }
+    // Few enough to insert one by one; ties keep their order.
+    let out: Vec<Info> = []
+    for t in move ts {
+        let at = out.len()
+        while at > 0 && thumb_before(t, out[at - 1]) { at = at - 1 }
+        out.insert(at, t) ?? ()
+    }
+    for k in 0..out.len() {
+        if !out[k].has("id") { out[k].put("id", vstr("$k")) }
+        if out[k].has("width") && out[k].has("height") { out[k].put("resolution", vstr("${out[k].int("width")}x${out[k].int("height")}")) }
+    }
+    out
+}
+priv fn thumb_before(a: Info, b: Info) -> bool {
+    for k in ["preference", "width", "height"] {
+        let x = a.num(k) ?? -1.0
+        let y = b.num(k) ?? -1.0
+        if x != y { return x < y }
+    }
+    if a.str("id") != b.str("id") { return std.text.cmp(a.str("id"), b.str("id")) == .Less }
+    std.text.cmp(a.str("url"), b.str("url")) == .Less
+}
+
+/// Fields that follow from others.
+priv fn common_fields(mut i: Info, last: bool) {
+    if i.num("duration") is .Some(d) { i.put("duration_string", vstr(span_text(d, ":"))) }
+    for kv in ["timestamp=upload_date", "release_timestamp=release_date", "modified_timestamp=modified_date"] {
+        let k = kv.split("=")
+        if !i.has(k[1]) && i.num(k[0]) is .Some(t) { i.put(k[1], vstr(date_text(t.to_i64(), "%Y%m%d"))) }
+    }
+    if !i.has("release_year") && i.str("release_date").len() == 8 { i.put("release_year", vint(digits(cut(i.str("release_date"), 0, 4)) ?? 0)) }
+    let live = i.str("live_status")
+    if live != "" {
+        for k in ["is_live", "was_live"] { if !i.has(k) { i.put(k, vbool(live == k)) } }
+        if live == "post_live" { i.put("was_live", vbool(true)) }
+    }
+    if last { for k in ["chapter", "season", "episode"] { if i.has("${k}_number") && !i.has(k) { i.put(k, vstr("${std.text.ascii_upper_str(cut(k, 0, 1))}${cut(k, 1, k.len())} ${i.int("${k}_number")}")) } } }
+    for kv in ["artist=artists", "album_artist=album_artists", "composer=composers", "creator=creators", "genre=genres"] {
+        let k = kv.split("=")
+        if i.has(k[1]) && !i.has(k[0]) {
+            let names: Vec<str> = list_text(i, k[1]).map { n => n.replace(",", "\u{ff0c}") }
+            i.put(k[0], vstr(std.text.join(names, ", ")))
+        } else if i.str(k[0]) != "" && !i.has(k[1]) { i.put(k[1], vstrs(i.str(k[0]).split(", "))) }
+    }
+}
+priv fn list_text(i: Info, key: str) -> Vec<str> { if i.get(key) is .Some(v) { all_at(v, "*").map { x => show_value(x) } } else { [] } }
+priv fn page_fields(mut i: Info, url: str) {
+    if !i.has("webpage_url") { i.put("webpage_url", vstr(url)) }
+    if !i.has("original_url") { i.put("original_url", vstr(url)) }
+    let w = i.str("webpage_url")
+    if !i.has("webpage_url_basename") { i.put("webpage_url_basename", vstr(base_name(if bare(w).ends_with("/") { cut(bare(w), 0, bare(w).len() - 1) } else { bare(w) }))) }
+    if !i.has("webpage_url_domain") { i.put("webpage_url_domain", vstr(host(w))) }
+}
+
+/// The subtitles the person wants, one format per language.
+priv fn Crew.choose_subs(c: Crew, i: Info) -> Vec<(str, Info)> needs { std.sys.Host } fails { Oops } {
+    let out: Vec<(str, Info)> = []
+    let own = c.o.has("subs") || c.o.has("all_subs") || (c.o.has("embed_subs") && !c.o.has("auto_subs"))
+    if !own && !c.o.has("auto_subs") { return out }
+    let langs: Vec<str> = []
+    let sets: Vec<std.json.Value> = []
+    let mine: u64 = 0
+    for key in ["subtitles", "automatic_captions"] {
+        if (key == "subtitles" && !own) || (key != "subtitles" && !c.o.has("auto_subs")) { continue }
+        if i.get(key) is .Some(.Object { keys, values }) {
+            for k in 0..keys.len() { if !langs.contains(keys[k]) { langs.push(keys[k].clone()); sets.push(values[k].clone()) } }
+        }
+        if key == "subtitles" { mine = langs.len() }
+    }
+    if langs.len() == 0 { return out }
+    let want: Vec<str> = []
+    if c.o.has("all_subs") { want = langs.clone() }
+    else if c.o.has("sub_langs") {
+        for part in std.text.join(c.o.all("sub_langs"), ",").split(",") {
+            let p = part.trim()
+            let minus = p.starts_with("-")
+            if minus { p = cut(p, 1, p.len()) }
+            if p == "" { continue }
+            let m = rx("^(?:$p)$")?
+            let hits: Vec<str> = if p == "all" { langs.clone() } else { langs.filter({ l => rx_in(m, l) }).map { l => l.clone() } }
+            // Naming a language that isn't there deserves a word.
+            if hits.len() == 0 && !minus && rx_first("^([A-Za-z0-9_-]+)$", p) != "" { c.net.warn("there are no \"$p\" subtitles") }
+            for l in hits { if minus { want = want.filter({ x => x != l }).map { x => x.clone() } } else if !want.contains(l) { want.push(l.clone()) } }
+        }
+    } else {
+        // English first, the video's own subtitles before automatic ones.
+        let first = ""
+        for n in [mine, langs.len()] {
+            for k in 0..n { if first == "" && langs[k] == "en" { first = langs[k].clone() } }
+            for k in 0..n { if first == "" && langs[k].starts_with("en") { first = langs[k].clone() } }
+        }
+        want = [if first != "" { first } else { langs[0].clone() }]
+    }
+    let kinds: Vec<str> = if c.o.get("sub_format") == "" { ["best"] } else { c.o.get("sub_format").split("/") }
+    for l in want {
+        for k in 0..langs.len() {
+            if langs[k] != l { continue }
+            let fs = all_at(sets[k], "*")
+            if fs.len() == 0 { continue }
+            let got: Option<std.json.Value> = .None
+            for ext in kinds {
+                if got is .Some(_) { break }
+                if ext == "best" { got = .Some(fs[fs.len() - 1].clone()) }
+                for f in fs { if jstr(f, "ext") == ext { got = .Some(f.clone()) } }
+            }
+            let f = Info.from(got ?? fs[fs.len() - 1].clone())
+            if got is .None { c.net.warn("no ${c.o.get("sub_format")} subtitles for $l; taking ${f.str("ext")}") }
+            if !f.has("ext") { f.put("ext", vstr(url_ext(f.str("url")))) }
+            out.push((l.clone(), f))
+        }
+    }
+    out
+}
+priv fn subs_value(subs: Vec<(str, Info)>) -> std.json.Value { let o = Info.new(); for s in subs { o.put(s.0, s.1.value()) }; o.value() }
+
+/// Makes ids usable in `-f` and unique.
+priv fn tidy_ids(mut fs: Vec<Info>) fails { Oops } {
+    let bad = rx("[\\s,/+\\[\\]()]")?
+    let count: Map<str, u64> = Map.new()
+    for k in 0..fs.len() {
+        let id = if fs[k].str("format_id") == "" { "$k" } else { drop_matches(bad, fs[k].str("format_id"), "_") }
+        fs[k].put("format_id", vstr(id))
+        count.insert(id.clone(), (count.lookup(id) ?? 0) + 1)
+    }
+    let at: Map<str, u64> = Map.new()
+    for k in 0..fs.len() {
+        let id = fs[k].str("format_id")
+        if (count.lookup(id) ?? 0) > 1 { let n = at.lookup(id) ?? 0; at.insert(id.clone(), n + 1); fs[k].put("format_id", vstr("$id-$n")) }
+        let now = fs[k].str("format_id")
+        if now != fs[k].str("ext") && " avi flv mkv mov mp4 webm aiff alac flac m4a mka mp3 ogg opus wav aac vorbis mhtml 3gp ".contains(" $now ") { fs[k].put("format_id", vstr("f$now")) }
+        if !fs[k].has("format") { fs[k].put("format", vstr("${fs[k].str("format_id")} - ${resolution(fs[k], "unknown")}${if fs[k].str("format_note") != "" { " (${fs[k].str("format_note")})" } else { "" }}")) }
+    }
+}
+
+priv fn Crew.rules(c: Crew) -> Rules { Rules { audios: c.o.has("audios"), videos: c.o.has("videos"), merge_ext: c.o.get("merge"), free: c.o.has("free") } }
+
+/// `-f`, or what to take without it.
+priv fn Crew.wish(mut c: Crew, i: Info, fs: Vec<Info>) -> str needs { std.sys.Host } fails { Oops } {
+    if c.o.get("format") != "" { return c.o.get("format") }
+    // -x -k keeps the video too, so it needs one.
+    if c.o.has("audio") || (c.o.has("audio_only") && !c.o.has("keep")) { return "ba/b" }
+    if c.o.has("all_formats") { return "all" }
+    let out = c.names.lookup("default") ?? ""
+    if out == "-" || (i.on("is_live") && !c.o.has("from_start")) { return "b/bv+ba" }
+    let usual = if c.o.has("audios") { "bv+ba/b" } else { "bv*+ba/b" }
+    if c.tools is .Some(_) { return usual }
+    // bdlp can join MP4 itself, but nothing else.
+    let mine = "bv*[ext=mp4][protocol!*=m3u8]+ba[ext=m4a][protocol!*=m3u8]/b"
+    let best = pick(fs, usual, c.rules())?
+    let own = pick(fs, mine, c.rules())?
+    if best.len() > 0 && own.len() > 0 && !c.hinted && best[0].str("format_id") != own[0].str("format_id") && (best[0].num("height") ?? 0.0) > (own[0].num("height") ?? 0.0) {
+        c.hinted = true
+        c.net.say("Better quality is there (${resolution(best[0], "?")}), but joining it needs ffmpeg")
+    }
+    mine
+}
+
+/// Picks formats, testing them first where that's needed.
+priv fn Crew.choose(mut c: Crew, i: Info, mut fs: Vec<Info>) -> Vec<Info> needs { std.sys.Host } fails { Oops } {
+    let spec = c.wish(i, fs)?
+    if spec == "-" {
+        loop {
+            let a = ask_person("Which format? (Enter for the best) ")?
+            let s = if a == "" { "bv*+ba/b" } else { a }
+            let got: Result<Vec<Info>, Oops> = try { pick(fs, s, c.rules())? }
+            match got {
+                .Ok(xs) => { if xs.len() > 0 { return xs }; c.net.say("There is no such format") }
+                .Err(e) => c.net.say(e.msg)
+            }
+        }
+    }
+    let check = c.o.get("check")
+    loop {
+        let got = pick(fs, spec, c.rules())?
+        let bad = ""
+        for g in got { for f in parts_of(g) {
+            let id = f.str("format_id")
+            if bad != "" || f.has("__works") || f.str("protocol") == "mhtml" || !(check == "selected" || (f.has("__needs_testing") && check != "no")) { continue }
+            if c.works(f)? { for k in 0..fs.len() { if fs[k].str("format_id") == id { fs[k].put("__works", vbool(true)) } } }
+            else { bad = id.clone(); c.net.say("Format $id doesn't work; looking for another") }
+        } }
+        if bad == "" { return got }
+        fs = fs.filter({ f => f.str("format_id") != bad }).map { f => f.clone() }
+    }
+}
+
+/// A video's formats, completed, sorted and with their final ids.
+priv fn Crew.ranked(c: Crew, i: Info, given: Vec<Info>) -> Vec<Info> fails { Oops } {
+    let fs = given.clone()
+    let tips = i.str("_format_sort_fields")
+    if i.get("_format_sort_fields") is .Some(v) { let t: Vec<str> = all_at(v, "*").map { x => x.as_str() ?? "" }; tips = std.text.join(t, ",") }
+    for k in 0..fs.len() {
+        complete(mut fs[k], i.num("duration") ?? 0.0)
+        if !fs[k].has("http_headers") && i.has("http_headers") { fs[k].also(i, "http_headers") }
+    }
+    let order = c.o.all("sort")
+    // `-r 1080` is the best up to that height, or else the smallest there is.
+    if c.o.get("height") != "" { order.insert(0, "res:${c.o.get("height")}") ?? () }
+    fs = sort_formats(fs, order, tips, c.o.has("sort_force"), c.o.has("free"))?
+    tidy_ids(mut fs)?
+    fs
+}
+
+/// Does everything with one video that has been looked up.
+pub fn Crew.video(mut c: Crew, f: Found, extra: Info, url: str) -> Info needs { std.sys.Host } fails { Oops } {
+    let i = f.info.clone()
+    c.videos = c.videos + 1
+    i.fill(extra)
+    page_fields(mut i, url)
+    if !i.has("_type") { i.put("_type", vstr("video")) }
+    if i.str("id") == "" { fail oops("${host(url)} gave no id for this video") }
+    if i.num("section_start") is .Some(a) && i.num("section_end") is .Some(b) && b > 0.0 { i.put("duration", vnum(((b - a) * 1000.0).round() / 1000.0)) }
+    let ch = chapters_of(i)
+    if ch.len() > 0 {
+        if (ch[0].num("start_time") ?? 0.0) > 0.0 { let z = Info.new(); z.put("start_time", vint(0)); ch.insert(0, z) ?? () }
+        for k in 0..ch.len() {
+            if !ch[k].has("start_time") { if k > 0 { let e = ch[k - 1].num("end_time") ?? 0.0; ch[k].put("start_time", vnum(e)) } }
+            if (ch[k].num("end_time") ?? 0.0) <= 0.0 {
+                let e = if k + 1 < ch.len() { ch[k + 1].num("start_time") } else { i.num("duration") }
+                if e is .Some(x) { ch[k].put("end_time", vnum(x)) }
+            }
+            if ch[k].str("title") == "" { ch[k].put("title", vstr("<Untitled Chapter ${k + 1}>")) }
+        }
+        i.put("chapters", vlist(ch.map { x => x.value() }))
+    }
+    if !i.has("playlist") { i.put("playlist", .Null); i.put("playlist_index", .Null) }
+    let pics = sorted_thumbs(i)
+    if c.o.get("check") == "all" {
+        let good: Vec<Info> = []
+        for p in pics { let r = c.net.ask(p.str("url"), [], .None, "head\n") catch { e => if e.stop { fail e } else { continue } }; if r.status < 400 { good.push(p.clone()) } }
+        pics = good
+    }
+    if pics.len() > 0 { i.put("thumbnails", vlist(pics.map { p => p.value() })); if !i.has("thumbnail") { i.put("thumbnail", vstr(pics[pics.len() - 1].str("url"))) } }
+    if !i.has("display_id") { i.put("display_id", vstr(i.str("id"))) }
+    common_fields(mut i, true)
+    i.put("fulltitle", vstr(i.str("title")))
+    let subs = c.choose_subs(i)?
+    i.put("requested_subtitles", if subs.len() > 0 { subs_value(subs) } else { .Null })
+
+    let fs: Vec<Info> = formats_of(i).filter({ x => x.str("url") != "" || x.has("fragments") }).map { x => x.clone() }
+    if fs.len() == 0 && !i.has("formats") && i.str("url") != "" { fs = [i.clone()] }
+    let from_start = !i.on("is_live") || c.o.has("from_start")
+    if !from_start { i.put("title", vstr("${i.str("title")} ${date_text(now_secs(), "%Y-%m-%d %H:%M")}")) }
+    if i.on("is_live") && fs.len() > 0 {
+        fs = fs.filter({ x => x.on("is_from_start") == from_start }).map { x => x.clone() }
+        if from_start && fs.len() == 0 { fail oops("this stream can't be recorded from the start. Leave out --live-from-start to record from now") }
+    }
+    let long = i.num("duration") ?? 0.0
+    fs = c.ranked(i, fs)?
+    if c.o.get("check") == "all" {
+        let good: Vec<Info> = []
+        for x in fs { if x.str("protocol") == "mhtml" || c.works(x)? { let y = x.clone(); y.put("__works", vbool(true)); good.push(y) } }
+        fs = good
+    }
+    if fs.len() > 0 && fs.all({ x => x.str("acodec") == "none" && x.str("vcodec") == "none" }) && !c.listing { c.net.warn("there are only pictures to download here, no video or sound (-F shows them)") }
+    i.put("formats", vlist(fs.map { x => x.value() }))
+    let trouble = if i.str("_problem") != "" { i.str("_problem") } else { "${host(url)} offers no formats that bdlp can download" }
+    if fs.len() == 0 && !c.o.has("no_formats_ok") && !(c.listing && !c.o.has("list_formats")) { fail oops(trouble) }
+    if fs.len() == 0 { c.net.warn(trouble) }
+
+    c.stage("pre_process", mut i)?
+    c.run_exec("pre_process", i)?
+    if c.unwanted(i, true)? is .Some(why) { c.net.say("Skipping: $why"); i.put("__skipped", vbool(true)); return i }
+    if c.o.has("watched") && !c.simulate && f.stats.len() > 0 && c.tube.authed { c.tube.watched(f)? }
+    if c.o.has("comments") && (f.cfg is .Object { .. } || f.section is .Object { .. }) {
+        if c.tube.comments(f, i.str("id"))? is .Some(xs) {
+            i.put("comment_count", vint(xs.len()))
+            i.put("comments", vlist(xs.map { x => x.value() }))
+        }
+    }
+    let sb = sb_choice(c.o.all("sb_mark"), false)?
+    for x in sb_choice(c.o.all("sb_remove"), true)? { if !sb.contains(x) { sb.push(x.clone()) } }
+    if c.o.has("no_sb") { sb = [] }
+    if sb.len() > 0 {
+        if i.str("extractor_key") == "Youtube" {
+            let got = sponsor_parts(c.net, c.o.get("sb_api"), sb, i.str("id"), long) catch { e => { if e.stop || c.o.get("errors") == "none" { fail e }; c.net.warn("SponsorBlock: ${e.msg}"); [] } }
+            c.net.say("SponsorBlock: ${got.len()} segment${if got.len() == 1 { "" } else { "s" }}")
+            i.put("sponsorblock_chapters", sponsor_values(got))
+        } else { c.net.say("SponsorBlock only knows YouTube videos") }
+    }
+    c.stage("after_filter", mut i)?
+    c.run_exec("after_filter", i)?
+    // Metadata options may have changed the list.
+    fs = formats_of(i)
+
+    if c.listing {
+        let name = shown(i.str("title"))
+        if c.o.has("list_thumbs") { let t = thumb_table(i); if t == "" { c.net.say("$name has no thumbnails") } else { c.net.say("Thumbnails of $name"); put_out(t) } }
+        if c.o.has("list_subs") {
+            for kv in [("automatic_captions", "Automatic captions"), ("subtitles", "Subtitles")] {
+                let t = sub_table(i, kv.0)
+                if t == "" { c.net.say("$name has no ${std.text.ascii_lower_str(kv.1)}") } else { c.net.say("${kv.1} of $name"); put_out(t) }
+            }
+        }
+        if c.o.has("list_formats") { let t = format_table(fs, long); if fs.len() > 0 { c.net.say("$name"); put_out(t) } }
+        if c.simulate && !c.o.has("simulate") { c.show(i)?; return i }
+    }
+
+    let picks: Vec<Info> = if fs.len() == 0 { [] } else { c.choose(i, mut fs)? }
+    if picks.len() == 0 {
+        if !c.o.has("no_formats_ok") { fail oops("no format matches \"${c.wish(i, fs)?}\". -F lists what there is") }
+        if fs.len() > 0 { c.net.warn("no format matches") }
+        picks = [Info.new()]
+    }
+    let ranges = c.ranges(i)?
+    let done: Vec<Info> = []
+    let full: Option<Oops> = .None
+    let base = i.num("section_start") ?? 0.0
+    let archive_ok = true
+    let archive_any = false
+    for p in picks {
+        for r in ranges {
+            if full is .Some(_) { continue }
+            let one = i.clone()
+            one.drop("formats")
+            let v = p.value()
+            if v is .Object { keys, values } { for k in 0..keys.len() { one.put(keys[k], values[k].clone()) } }
+            one.also(i, "formats")
+            if r.has("start_time") || base > 0.0 || i.has("section_end") {
+                let a = base + (r.num("start_time") ?? 0.0)
+                let b: Option<f64> = r.num("end_time")
+                if b is .Some(x) { let e = if long > 0.0 { x.min(long) } else { x }; b = if e > 1.0e17 { .None } else { .Some(base + e) } } else if long > 0.0 && base > 0.0 { b = .Some(base + long) }
+                one.put("section_start", vnum(a))
+                one.put("section_end", if b is .Some(x) { vnum(x) } else { .Null })
+                one.text("section_title", r.str("title"))
+                if r.has("index") { one.also(r, "index"); one.put("section_number", vint(r.int("index"))); one.drop("index") }
+            }
+            let end: Result<bool, Oops> = try { c.save(mut one, subs)? }
+            match end {
+                .Ok(b) => { if b { archive_any = true } else { archive_ok = false } }
+                .Err(e) => { if !e.halt { fail e }; archive_any = true; full = .Some(e) }
+            }
+            one.drop("formats")
+            done.push(one)
+        }
+    }
+    if archive_any && archive_ok { c.remember(i)? }
+    i.put("requested_downloads", vlist(done.map { d => tidy_json(d, false) }))
+    if done.len() > 0 {
+        let last = picks[picks.len() - 1].value()
+        if last is .Object { keys, values } { for k in 0..keys.len() { i.put(keys[k], values[k].clone()) } }
+    }
+    c.stage("after_video", mut i)?
+    c.run_exec("after_video", i)?
+    if full is .Some(e) { fail e }
+    i
+}
+
+/// The parts of the video to download; one empty entry means all of it.
+priv fn Crew.ranges(c: Crew, i: Info) -> Vec<Info> needs { std.sys.Host } fails { Oops } {
+    let s = slices("--download-sections", c.o.all("sections"), true)?
+    let out: Vec<Info> = []
+    let ch = chapters_of(i)
+    let long = i.num("duration") ?? 0.0
+    for p in s.titles {
+        let m = rx(p)?
+        let any = false
+        for k in 0..ch.len() { if rx_in(m, ch[k].str("title")) { any = true; let x = ch[k].clone(); x.put("index", vint(k)); out.push(x) } }
+        if !any { c.net.say(if ch.len() == 0 { "This video has no chapters, so \"$p\" matches nothing" } else { "No chapter matches \"$p\"" }) }
+    }
+    for r in s.spans {
+        let x = Info.new()
+        let a = if r.0 < 0.0 && long > 0.0 { (long + r.0).max(0.0) } else { r.0.max(0.0) }
+        let b = if r.1 < 0.0 && long > 0.0 { (long + r.1).max(0.0) } else { r.1 }
+        x.put("start_time", vnum(a))
+        x.put("end_time", vnum(b))
+        out.push(x)
+    }
+    if s.from_url && (i.has("start_time") || i.has("end_time")) {
+        let x = Info.new()
+        x.put("start_time", vnum(i.num("start_time") ?? 0.0))
+        x.put("end_time", vnum(i.num("end_time") ?? 1.0e18))
+        out.push(x)
+    } else if s.spans.len() == 0 && s.titles.len() == 0 { out.push(Info.new()) }
+    out
+}
+
+priv fn full_path(p: str) -> str needs { std.sys.Host } {
+    if is_absolute(p) { return p.clone() }
+    slashed(std.sys.Fs.resolve(p) ?? p.clone())
+}
+/// Moves a file, across disks if need be.
+pub fn move_file(from: str, to: str) needs { std.sys.Fs } fails { Oops } {
+    if from == to { return }
+    make_room(to)?
+    std.sys.Fs.rename(from, to) catch {
+        std.sys.IoError { .. } => {
+            let stamp = mtime_of(from)
+            let half = "$to.moving"
+            let _ = std.sys.Fs.copy_file(from, half) catch { e => fail disk(e) }
+            put_over(half, to)?
+            if stamp is .Some(m) { set_mtime(to, m) }
+            std.sys.Fs.remove(from) catch { e => fail disk(e) }
+        }
+    }
+}
+
+/// Whether an extra file may be written at `path`; says so when it's there already.
+priv fn Crew.may_write(c: Crew, path: str, what: str) -> bool needs { std.sys.Host } {
+    if c.o.get("overwrite") == "no" && have(path) { c.net.say("The $what is already there"); return false }
+    true
+}
+priv fn write_text(path: str, text: str) needs { std.sys.Host } fails { Oops } {
+    make_room(path)?
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { e => fail oops("can't write $path: $e") }
+}
+
+priv fn Crew.want_thumb(c: Crew) -> bool { c.o.has("w_thumb") || c.o.has("embed_thumb") }
+
+/// Downloads thumbnails next to `temp`, to end up next to `last`. Returns what it got.
+priv fn Crew.save_thumbs(c: Crew, i: Info, temp: str, last: str) -> Vec<(Info, str, str)> needs { std.sys.Host } fails { Oops } {
+    let out: Vec<(Info, str, str)> = []
+    let pics = list_of(i, "thumbnails")
+    let every = c.o.get("w_thumb") == "all"
+    if pics.len() == 0 { c.net.say("There is no thumbnail"); return out }
+    let n = pics.len()
+    for back in 0..n {
+        let t = pics[n - 1 - back].clone()
+        let ext = if t.str("ext") != "" { t.str("ext") } else if url_ext(t.str("url")) != "" { url_ext(t.str("url")) } else { "jpg" }
+        if every && n > 1 { ext = "${t.str("id")}.$ext" }
+        let a = with_ext(temp, ext, i.str("ext"))
+        let b = with_ext(last, ext, i.str("ext"))
+        let there = if have(b) { b.clone() } else if have(a) { a.clone() } else { "" }
+        if there != "" && c.o.get("overwrite") == "no" { t.put("filepath", vstr(there)); out.push((t, there, b)) }
+        else {
+            let hs = headers_of(t)
+            let r = c.net.fetch_any(t.str("url"), hs.view_of(), .None) catch { e => { if e.stop { fail e }; c.net.warn("thumbnail: ${e.msg}"); continue } }
+            if r.status >= 400 || r.body.len() == 0 { c.net.debug("thumbnail ${t.str("url")}: HTTP ${r.status}"); continue }
+            make_room(a)?
+            std.sys.Fs.write(a, r.body) catch { e => fail oops("can't write $a: $e") }
+            t.put("filepath", vstr(a))
+            out.push((t, a, b))
+        }
+        if !every { break }
+    }
+    if out.len() == 0 { c.net.warn("couldn't get a thumbnail") } else { c.net.say("Got ${if out.len() == 1 { "the thumbnail" } else { "${out.len()} thumbnails" }}") }
+    out
+}
+
+priv fn Crew.save_subs(c: Crew, mut it: Item, temp: str, last: str) needs { std.sys.Host } fails { Oops } {
+    let got: Vec<(str, Info)> = []
+    for s in it.subs.clone() {
+        let f = s.1.clone()
+        let ext = "${s.0}.${f.str("ext")}"
+        let a = with_ext(temp, ext, it.i.str("ext"))
+        let b = with_ext(last, ext, it.i.str("ext"))
+        let there = if have(b) { b.clone() } else if have(a) { a.clone() } else { "" }
+        if there != "" && c.o.get("overwrite") == "no" { c.net.say("The ${s.0} subtitles are already there"); f.put("filepath", vstr(there)); it.moves.push((there, b)); got.push((s.0.clone(), f)); continue }
+        c.net.say("Getting the ${s.0} subtitles")
+        make_room(a)?
+        let r: Result<u8, Oops> = try {
+            if f.has("data") { write_text(a, f.str("data"))? } else {
+                let nap_for = c.o.num("sleep_subs", 0.0)?
+                if nap_for > 0.0 { wait_for(nap_for)? }
+                let proto = f.str("protocol")
+                if proto.starts_with("m3u8") || proto.starts_with("youtube_live_chat") {
+                    let g = f.clone()
+                    g.also(it.i, "webpage_url")
+                    g.put("format_id", vstr("sub-${s.0}"))
+                    if have(a) { std.sys.Fs.remove(a) catch { e => fail disk(e) } }
+                    c.fetch(g, a, "${s.0} subtitles")?
+                } else {
+                    let hs = headers_of(if f.has("http_headers") { f } else { it.i })
+                    let r = c.net.get(f.str("url"), hs.view_of())?
+                    std.sys.Fs.write(a, r.body) catch { e => fail oops("can't write $a: $e") }
+                }
+            }
+            0u8
+        }
+        if r is .Err(e) {
+            if e.stop || c.o.get("errors") == "none" { fail e }
+            c.net.warn("couldn't get the ${s.0} subtitles: ${e.msg}")
+            continue
+        }
+        f.put("filepath", vstr(a))
+        it.moves.push((a, b))
+        got.push((s.0.clone(), f))
+    }
+    it.subs = got
+}
+
+priv fn desktop_text(s: str) -> str { s.replace("\\", "\\\\").replace(" ", "\\s").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r") }
+priv fn Crew.save_links(c: Crew, i: Info) needs { std.sys.Host } fails { Oops } {
+    let url = i.str("webpage_url")
+    let mac = std.os.target() is .MacOs
+    for kind in ["url", "webloc", "desktop"] {
+        if !c.o.has("w_$kind") && !(c.o.has("w_link") && kind == (if on_windows() { "url" } else if mac { "webloc" } else { "desktop" })) { continue }
+        // Only plain web links: these files are for clicking on.
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains("\n") || url.contains("\r") { c.net.warn("can't make a shortcut to that address"); continue }
+        let path = with_ext(c.name("link", i)?, kind, i.str("ext"))
+        if !c.may_write(path, "shortcut") { continue }
+        write_text(path, match kind {
+            "url" => "[InternetShortcut]\r\nURL=$url\r\n"
+            "webloc" => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>URL</key>\n\t<string>${html_text(url)}</string>\n</dict>\n</plist>\n"
+            _ => "[Desktop Entry]\nEncoding=UTF-8\nName=${desktop_text(base_name(split_ext(path).0))}\nType=Link\nURL=$url\nIcon=text-html\n"
+        })?
+    }
+}
+
+/// What the file will be called once everything is converted, as far as that's known.
+priv fn Crew.last_ext(c: Crew, i: Info) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in ["recode", "remux"] { let s = c.o.get(k); if s != "" { let t = target_of(i.str("ext"), s); if t.0 != "" { out.push(t.0) } } }
+    if out.len() == 0 && c.o.has("extract") {
+        let f = c.o.get("audio_format")
+        match f {
+            "" | "best" => { for e in ["opus", "m4a", "mp3", "ogg"] { out.push(e.clone()) } }
+            "vorbis" => out.push("ogg")
+            "aac" | "alac" => out.push("m4a")
+            _ => if !f.contains(">") && !f.contains("/") { out.push(f) }
+        }
+    }
+    out
+}
+
+/// Handles one chosen format of one video. True when it should go into the archive.
+priv fn Crew.save(mut c: Crew, mut i: Info, subs: Vec<(str, Info)>) -> bool needs { std.sys.Host } fails { Oops } {
+    if !i.has("format") && i.has("ext") { i.put("format", vstr(i.str("ext"))) }
+    if c.unwanted(i, false)? is .Some(why) { c.net.say("Skipping: $why"); return false }
+    let force = c.o.has("force_archive")
+    c.meta("video", mut i)?
+    c.downloads = c.downloads + 1
+    let most = c.o.num("max", 1.0e18)?
+    let full = c.downloads.to_f64() >= most
+    let path = c.name("default", i)?
+    i.put("_filename", vstr(path))
+    i.put("filename", vstr(path))
+    c.show(i)?
+    c.run_exec("video", i)?
+    if c.simulate { if full { fail halt("that was the last of --max-downloads") }; return force }
+    if path == "" { return false }
+    if path == "-" { c.to_stdout(i)?; if full { fail halt("that was the last of --max-downloads") }; return true }
+    let temp = c.placed("temp", c.leaf("default", i)?)
+    let it = Item { i: i.clone(), file: temp.clone(), home: dir_name(path), subs: subs.clone() }
+    make_room(path)?
+    make_room(temp)?
+
+    // The files around the video.
+    if c.o.has("w_description") {
+        let p = c.name("description", i)?
+        if !i.has("description") { c.net.say("The video has no description") } else if p != "" && c.may_write(p, "description") { write_text(p, i.str("description"))? }
+    }
+    let sub_base = c.name("subtitle", i)?
+    if it.subs.len() > 0 && sub_base != "" { c.save_subs(mut it, temp, sub_base)? }
+    else if c.o.has("subs") || c.o.has("auto_subs") || c.o.has("embed_subs") { c.net.say("There are no subtitles in the languages you asked for") }
+    if c.want_thumb() {
+        let base = c.name("thumbnail", i)?
+        if base != "" { for t in c.save_thumbs(i, temp, base)? { it.thumbs.push(t.0.clone()); it.moves.push((t.1.clone(), t.2.clone())) } }
+    }
+    let json_path = ""
+    if c.o.has("w_info") || c.o.has("comments") {
+        let p = c.name("infojson", i)?
+        if p != "" {
+            json_path = p.clone()
+            if c.may_write(p, "info.json") { write_text(p, json_text(tidy_json(stamped(i), !c.o.has("raw_info")), true, 0))? }
+            it.i.put("infojson_filename", vstr(p))
+        }
+    }
+    c.save_links(i)?
+
+    c.stage("before_dl", mut it.i)?
+    let to_subs = c.o.get("convert_subs")
+    if to_subs != "" && to_subs != "none" { c.convert_subs(mut it, to_subs)? }
+    let to_pics = c.o.get("convert_thumbs")
+    if to_pics != "" && to_pics != "none" { c.convert_thumbs(mut it, to_pics)? }
+    c.run_exec("before_dl", it.i)?
+
+    if c.o.has("skip") || !i.has("format_id") && !i.has("url") {
+        it.file = ""
+        c.settle(mut it)?
+        i = it.i.clone()
+        if full { fail halt("that was the last of --max-downloads") }
+        return force
+    }
+
+    // Already here?
+    let found = ""
+    if c.o.get("overwrite") != "yes" {
+        for e in c.last_ext(it.i) { for p in [path.clone(), temp.clone()] { let q = with_ext(p, e, i.str("ext")); if found == "" && have(q) { found = q.clone() } } }
+        for p in [path.clone(), temp.clone()] { if found == "" && have(p) { found = p.clone() } }
+        if found != "" && c.o.has("no_part") && i.int("filesize") > 0 && size_of(found) < i.int("filesize") && !i.has("requested_formats") { found = "" }
+    } else { for p in [path.clone(), temp.clone()] { if have(p) { std.sys.Fs.remove(p) catch { e => fail disk(e) } } } }
+    if found != "" {
+        c.net.say("Already have it (--force downloads it again)")
+        it.file = found.clone()
+        it.i.put("ext", vstr(split_ext(found).1))
+        // Files bdlp finished are finished. Only a leftover that still needs converting goes on.
+        it.fresh = false
+        if split_ext(found).1 != i.str("ext") || !(c.o.has("extract") || c.o.has("remux") || c.o.has("recode")) {
+            if dir_name(found) != it.home { let to = "${if it.home == "" { "" } else { "${it.home}/" }}${base_name(found)}"; move_file(found, to)?; it.file = to }
+            c.drop_side_files(mut it)
+            c.settle(mut it)?
+            it.i.put("filepath", vstr(full_path(it.file)))
+            c.stage("after_move", mut it.i)?
+            c.run_exec("after_move", it.i)?
+            i = it.i.clone()
+            c.tell(it.file)
+            if full { fail halt("that was the last of --max-downloads") }
+            return true
+        }
+    } else {
+        let off = c.wrong_size(it.i)?
+        if off != "" { c.net.say("Skipping: $off"); it.file = ""; c.settle(mut it)?; return false }
+        c.pause_before()?
+        c.get_media(mut it)?
+        it.fresh = true
+    }
+    let mended: Result<u8, Oops> = try { c.finish(mut it)?; 0u8 }
+    if mended is .Err(e) {
+        if e.stop || !(c.o.get("errors") == "all") { fail Oops { msg: "${e.msg}. The download itself is at ${it.file}", stop: e.stop } }
+        c.net.warn(e.msg)
+    }
+    let main = it.file.clone()
+    it.file = "${if it.home == "" { "" } else { "${it.home}/" }}${base_name(main)}"
+    if have(main) { move_file(main, it.file)? }
+    c.settle(mut it)?
+    it.i.put("filepath", vstr(full_path(it.file)))
+    if c.o.has("mtime") && it.i.num("timestamp") is .Some(t) { set_mtime(it.file, std.time.Timestamp { ns: t.to_i64() * 1_000_000_000 }) }
+    c.stage("after_move", mut it.i)?
+    c.run_exec("after_move", it.i)?
+    i = it.i.clone()
+    c.tell(it.file)
+    if full { fail halt("that was the last of --max-downloads") }
+    let _ = json_path
+    true
+}
+
+/// The finished file's path goes to standard output, unless something else was asked for there.
+priv fn Crew.tell(c: Crew, path: str) needs { std.sys.Host } {
+    if c.prints.any({ p => p.2 == "" }) || c.o.has("json_one") || c.o.has("json") || c.o.has("json_print") { return }
+    put_out("$path\n")
+}
+/// When there's nothing to embed into, files fetched only for embedding go again.
+priv fn Crew.drop_side_files(c: Crew, mut it: Item) needs { std.sys.Host } {
+    if c.o.has("embed_subs") && !c.o.has("subs") && !c.o.has("auto_subs") && !c.o.has("all_subs") { for s in it.subs.clone() { let p = s.1.str("filepath"); std.sys.Fs.remove(p) catch { std.sys.IoError { .. } => () }; it.moves = it.moves.filter({ m => m.0 != p }).map { m => m.clone() } } }
+    if c.o.has("embed_thumb") && !c.o.has("w_thumb") { for t in it.thumbs.clone() { let p = t.str("filepath"); std.sys.Fs.remove(p) catch { std.sys.IoError { .. } => () }; it.moves = it.moves.filter({ m => m.0 != p }).map { m => m.clone() } } }
+}
+/// Moves the files that go along to where they belong.
+priv fn Crew.settle(c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops } {
+    for m in it.moves.clone() {
+        if !have(m.0) { continue }
+        let to = if m.1 != "" { m.1.clone() } else { "${if it.home == "" { "" } else { "${it.home}/" }}${base_name(m.0)}" }
+        move_file(m.0, to)?
+        for k in 0..it.subs.len() { if it.subs[k].1.str("filepath") == m.0 { it.subs[k].1.put("filepath", vstr(to)) } }
+        for k in 0..it.thumbs.len() { if it.thumbs[k].str("filepath") == m.0 { it.thumbs[k].put("filepath", vstr(to)) } }
+    }
+    it.moves = []
+    if it.subs.len() > 0 { it.i.put("requested_subtitles", subs_value(it.subs)) }
+}
+/// YouTube refuses links until an advert could have played.
+priv fn Crew.until_ready(c: Crew, i: Info) needs { std.sys.Host } fails { Oops } {
+    let at: f64 = 0.0
+    for f in parts_of(i) { at = at.max(f.num("available_at") ?? 0.0) }
+    let left = at - now_secs().to_f64()
+    if left <= 0.0 || left > 3600.0 { return }
+    c.net.say("YouTube wants a ${left.to_u64()} second wait first")
+    wait_for(left)?
+}
+priv fn Crew.pause_before(c: Crew) needs { std.sys.Host } fails { Oops } {
+    let lo = c.o.num("sleep", 0.0)?
+    if lo <= 0.0 { return }
+    let hi = c.o.num("sleep_max", lo)?.max(lo)
+    let b = std.sys.Random.bytes(2) catch { e => fail oops("no random numbers: $e") }
+    let s = lo + (hi - lo) * ((b[0].to_u64() * 256 + b[1].to_u64()).to_f64() / 65535.0)
+    c.net.say("Waiting ${fixed(s, 1)} seconds (--sleep-interval)")
+    wait_for(s)?
+}
+/// Why the size limits rule a file out, or `""`.
+priv fn Crew.wrong_size(c: Crew, i: Info) -> str fails { Oops } {
+    let size = 0.0
+    for f in parts_of(i) { size = size + (f.num("filesize") ?? 0.0) }
+    if size <= 0.0 { return "" }
+    if c.o.size("min_size")? is .Some(m) && size < m { return "${bytes_text(size)} is less than --min-filesize" }
+    if c.o.size("max_size")? is .Some(m) && size > m { return "${bytes_text(size)} is more than --max-filesize" }
+    ""
+}
+/// Streams a video to standard output.
+priv fn Crew.to_stdout(c: Crew, i: Info) needs { std.sys.Host } fails { Oops } {
+    let fs = parts_of(i)
+    c.until_ready(i)?
+    if fs.len() > 1 { c.net.warn("several formats can't go to standard output as one file, so they come one after the other") }
+    for f in fs { let g = i.clone(); g.drop("requested_formats"); let v = f.value(); if v is .Object { keys, values } { for k in 0..keys.len() { g.put(keys[k], values[k].clone()) } }; c.pour(g, "stream")? }
+}
+
+/// The video looked up again, for links that have gone stale.
+priv fn Crew.again(mut c: Crew, i: Info) -> Info needs { std.sys.Host } fails { Oops } {
+    let f = c.look(i.str("webpage_url"))?
+    let new = i.clone()
+    let ids: Vec<str> = parts_of(i).map { x => x.str("format_id") }
+    let fs = c.ranked(f.info, formats_of(f.info))?
+    let parts: Vec<Info> = []
+    for old in parts_of(i) {
+        for x in fs {
+            if x.str("format_id") != old.str("format_id") || x.str("ext") != old.str("ext") { continue }
+            let y = old.clone()
+            for k in ["url", "fragments", "http_headers", "filesize", "available_at"] { y.also(x, k) }
+            parts.push(y)
+            break
+        }
+    }
+    if parts.len() != ids.len() { fail oops("the site no longer offers format ${std.text.join(ids, "+")}") }
+    if i.has("requested_formats") { new.put("requested_formats", vlist(parts.map { p => p.value() })) } else { for k in ["url", "fragments", "http_headers", "filesize", "available_at"] { new.also(parts[0], k) } }
+    new
+}
+
+/// Downloads the chosen formats and joins them.
+priv fn Crew.get_media(mut c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops } {
+    let res: Vec<str> = parts_of(it.i).map { f => "${f.str("format_id")}${if f.has("height") { " ${if f.has("width") { std.num.min(f.int("width"), f.int("height")) } else { f.int("height") }}p" } else { "" }}" }
+    let long = if it.i.num("duration") is .Some(d) { " (${span_text(d, ":")})" } else { "" }
+    c.net.say("${shown(it.i.str("title"))}$long: ${std.text.join(res, " + ")}")
+    c.net.show.info = it.i.clone()
+    let left: u64 = 4
+    loop {
+        c.until_ready(it.i)?
+        let r: Result<u8, Oops> = try { c.get_once(mut it)?; 0u8 }
+        if r is .Err(e) {
+            if !e.stale || left == 0 { fail e }
+            left = left - 1
+            c.net.say("Getting fresh links")
+            wait_for(3.0)?
+            it.i = c.again(it.i)?
+            continue
+        }
+        return
+    }
+}
+priv fn Crew.get_once(mut c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops } {
+    let ext = it.i.str("ext")
+    if it.i.has("section_start") || it.i.num("section_end") is .Some(_) { c.with_ffmpeg(it.i, it.file)?; return }
+    let fs = parts_of(it.i)
+    if fs.len() > 1 && c.o.has("embed_thumb") && c.o.get("merge") == "" && ext == "webm" {
+        c.net.say("webm can't hold a thumbnail, so this becomes an mkv")
+        it.file = with_ext(it.file, "mkv", "webm")
+        ext = "mkv"
+        it.i.put("ext", vstr("mkv"))
+    }
+    let gen = fs[0].str("protocol") == "http_dash_segments_generator"
+    if fs.len() == 1 {
+        if gen { c.from_start(it.i, fs, [it.file.clone()])? } else { c.fetch(it.i, it.file, if it.i.str("vcodec") == "none" { "audio" } else { "video" })? }
+        c.mend(mut it)?
+        return
+    }
+    let files: Vec<str> = []
+    let all: Vec<Info> = []
+    for f in fs {
+        let g = it.i.clone()
+        g.drop("requested_formats")
+        let v = f.value()
+        if v is .Object { keys, values } { for k in 0..keys.len() { g.put(keys[k], values[k].clone()) } }
+        files.push(with_ext(it.file, "f${f.str("format_id")}.${f.str("ext")}", ext))
+        all.push(g)
+    }
+    if gen { c.from_start(it.i, all, files)? }
+    else if c.tool_for(fs[0].str("protocol")) == "ffmpeg" && c.tools is .Some(_) { c.with_ffmpeg(it.i, it.file)?; return }
+    else { for k in 0..all.len() { if !have(files[k]) { c.fetch(all[k], files[k], if all[k].str("vcodec") == "none" { "audio" } else { "video" })? } } }
+    c.net.say("Joining video and audio")
+    c.join(it.i, all, files, it.file)?
+    for p in files { c.done_with(mut it, p) }
+}
+
+priv fn is_ts(path: str) -> bool needs { std.sys.Fs } {
+    let w = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move w)
+    let b = std.sys.Fs.read_exact_at(w, 0, 189) catch { std.sys.IoError { .. } => return false }
+    b.len() == 189 && b[0] == 0x47 && b[188] == 0x47
+}
+/// Joins separately downloaded streams into `out`: MP4 by itself, the rest with ffmpeg.
+priv fn Crew.join(c: Crew, i: Info, fs: Vec<Info>, files: Vec<str>, out: str) needs { std.sys.Host } fails { Oops } {
+    let ext = split_ext(out).1
+    let native = (ext == "mp4" || ext == "m4a" || ext == "mov") && files.all({ p => p.ends_with(".mp4") || p.ends_with(".m4a") }) && !files.any({ p => is_ts(p) }) && c.o.all("ppa").len() == 0
+    let temp = middle_ext(out, "temp")
+    if native {
+        let r: Result<u8, Oops> = try { mp4_join(files.view_of(), temp)?; 0u8 }
+        match r {
+            .Ok(_) => { put_over(temp, out)?; return }
+            .Err(e) => { std.sys.Fs.remove(temp) catch { std.sys.IoError { .. } => () }; if c.tools is .None { fail oops("${e.msg}. ffmpeg may manage to join them") }; c.net.debug(e.msg) }
+        }
+    }
+    let t = c.tools.clone() ?? fail no_ffmpeg("joining ${files.len()} formats into $ext")
+    let o: Vec<str> = ["-c", "copy"]
+    let sounds: u64 = 0
+    for k in 0..fs.len() {
+        if fs[k].str("acodec") != "none" {
+            o.append_move(["-map", "$k:a:0"])
+            if fs[k].str("protocol").starts_with("m3u8") && t.audio_codec(files[k])? == "aac" { o.append_move(["-bsf:a:$sounds", "aac_adtstoasc"]) }
+            sounds = sounds + 1
+        }
+        if fs[k].str("vcodec") != "none" { o.append_move(["-map", "$k:v:0"]) }
+    }
+    let ins: Vec<Leg> = files.map { p => Leg { path: p.clone() } }
+    t.run("merger", ins, [Leg { path: temp.clone(), opts: o }])?
+    put_over(temp, out)?
+    let _ = i
+}
+/// Repairs what single downloads tend to get wrong.
+priv fn Crew.mend(c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops } {
+    let how = c.o.get("fixup")
+    if how == "never" || how == "ignore" { return }
+    let ext = it.i.str("ext")
+    let proto = it.i.str("protocol")
+    if (ext == "mp4" || ext == "m4a") && is_ts(it.file) {
+        if c.o.has("mpegts") { return }
+        let .Some(t) = c.tools.clone() else {
+            // Plays better under its true name.
+            let new = with_ext(it.file, "ts", ext)
+            put_over(it.file, new)?
+            it.file = new
+            it.i.put("ext", vstr("ts"))
+            c.net.say("This is an MPEG-TS stream; with ffmpeg installed bdlp would turn it into an mp4")
+            return
+        }
+        if how == "warn" { c.net.warn("the file is MPEG-TS inside, not $ext"); return }
+        let o = copy_opts(true, "")
+        o.append_move(["-f", "mp4"])
+        if t.audio_codec(it.file)? == "aac" { o.append_move(["-bsf:a", "aac_adtstoasc"]) }
+        t.redo("fixupm3u8", it.file, o)?
+        return
+    }
+    // Fragmented MP4 confuses some players; rewrite it as a plain one.
+    if (ext == "mp4" || ext == "m4a") && (it.i.str("container").ends_with("_dash") || proto.starts_with("m3u8") || proto.starts_with("http_dash")) {
+        if how == "warn" { c.net.warn("the file is fragmented; some players can't handle that"); return }
+        let temp = middle_ext(it.file, "temp")
+        let r: Result<u8, Oops> = try { mp4_join([it.file.clone()], temp)?; 0u8 }
+        if r is .Ok(_) { put_over(temp, it.file)?; return }
+        std.sys.Fs.remove(temp) catch { std.sys.IoError { .. } => () }
+        if c.tools is .Some(t) { let o = copy_opts(true, ""); o.append_move(["-f", "mp4"]); t.redo("fixupm4a", it.file, o)? }
+    } else if it.i.on("is_from_start") && c.tools is .Some(t) { t.redo("fixupduplicatemoov", it.file, copy_opts(true, ""))? }
+}
+
+/// Everything after the download, in the order that works.
+priv fn Crew.finish(c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops } {
+    let o = c.o.clone()
+    it.i.put("filepath", vstr(it.file))
+    let ratio = it.i.num("stretched_ratio") ?? 1.0
+    if ratio != 1.0 && it.fresh && it.i.str("vcodec") != "none" && o.get("fixup") != "never" {
+        if c.tools is .Some(t) && o.get("fixup") != "warn" { let p = copy_opts(true, ""); p.append_move(["-aspect", fixed(ratio, 6)]); t.redo("fixupstretched", it.file, p)? }
+        else { c.net.warn("the picture is stretched; ffmpeg can fix that") }
+    }
+    c.stage("post_process", mut it.i)?
+    if o.has("extract") { c.extract_audio(mut it)? }
+    if o.get("remux") != "" && !o.has("recode") { c.convert_video(mut it, o.get("remux"), false)? }
+    if o.get("recode") != "" { c.convert_video(mut it, o.get("recode"), true)? }
+    let marks = !o.has("no_sb") && (o.has("sb_mark") || o.has("sb_remove"))
+    let cutting = o.has("cut") || marks
+    if o.has("embed_subs") { c.embed_subs(mut it, o.has("subs") || o.has("auto_subs"))? }
+    if cutting { c.cut_out(mut it)? }
+    let chapters = o.get("embed_chapters") == "yes" || (o.get("embed_chapters") != "no" && (o.has("embed_meta") || (marks && o.has("sb_mark"))))
+    let json = o.get("embed_info")
+    if o.has("embed_meta") || chapters || json == "yes" {
+        let file = it.i.str("infojson_filename")
+        let mine = ""
+        if json == "yes" && file == "" && " mkv mka ".contains(" ${it.i.str("ext")} ") {
+            mine = with_ext(it.file, "info.json", "")
+            write_text(mine, json_text(tidy_json(stamped(it.i), !o.has("raw_info")), true, 0))?
+            file = mine.clone()
+        }
+        if json == "no" { file = "" }
+        let ran: Result<u8, Oops> = try { c.embed_meta(mut it, o.has("embed_meta"), chapters, file)?; 0u8 }
+        if mine != "" { std.sys.Fs.remove(mine) catch { std.sys.IoError { .. } => () } }
+        if ran is .Err(e) { fail e }
+    }
+    if o.has("embed_thumb") { c.embed_thumb(mut it, o.has("w_thumb"))? }
+    if o.has("split") { c.split(it)? }
+    if o.has("xattrs") { c.xattrs(it)? }
+    it.i.put("filepath", vstr(it.file))
+    c.run_exec("post_process", it.i)?
+}
+
+// Finding what a URL is.
+
+/// Asks the right site about `url`.
+pub fn Crew.look(mut c: Crew, url: str) -> Found needs { std.sys.Host } fails { Oops } {
+    if for_youtube(url) { return c.tube.open(url)? }
+    look_elsewhere(c.net, url, c.o.has("file_urls"))?
+}
+
+/// Takes whatever the person typed.
+pub fn Crew.typed_url(c: Crew, given: str) -> str needs { std.sys.Host } fails { Oops } {
+    let u = given.trim()
+    if u.starts_with("<") && u.ends_with(">") { u = cut(u, 1, u.len() - 1) }
+    // Never send the name of a local file to a search engine.
+    if is_absolute(u) || slashed(u).starts_with("./") || slashed(u).starts_with("../") || u.starts_with("~") || have(u) { fail oops("$u is a file, not a web address. -B FILE reads URLs from a file, --load-info-json FILE a saved video") }
+    if for_youtube(u) || u.contains("://") { return if u.starts_with("youtu") || u.starts_with("www.") || u.starts_with("m.y") { "https://$u" } else { u } }
+    if rx_first("^([^\\s/]+\\.[^\\s/]+/)", u) != "" || rx_first("^([A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[a-z]{2,})$", u) != "" { return "https://$u" }
+    let how = c.o.get("search")
+    if how == "error" { fail oops("\"$u\" isn't a web address. To search, write \"ytsearch:$u\"") }
+    if how == "" || how == "auto" || how == "auto_warning" || how == "fixup_error" { how = "ytsearch" }
+    if !how.starts_with("ytsearch") { fail oops("--default-search takes ytsearch, ytsearchdate, ytsearch5 and so on, not \"$how\"") }
+    c.net.say("Searching YouTube for \"$u\"")
+    "${if how.ends_with(":") { cut(how, 0, how.len() - 1) } else { how }}:$u"
+}
+
+/// Handles a URL to its end, following redirects and playlists. `extra` comes from around it.
+pub fn Crew.url(mut c: Crew, url: str, extra: Info) -> Option<Info> needs { std.sys.Host } fails { Oops } {
+    let outer = Info.new()
+    let at = url.clone()
+    let hops: u64 = 0
+    loop {
+        hops = hops + 1
+        if hops > 10 { fail oops("$url keeps redirecting") }
+        if youtube_id(at) is .Some(id) && c.archive.contains("youtube $id") && param(at, "list") == "" {
+            if c.o.has("break_existing") { fail halt("$id is already in the archive, so that's all") }
+            c.net.say("Skipping: $id is already in the archive")
+            return .None
+        }
+        let f = c.look(at)?
+        let kind = f.info.str("_type")
+        if kind == "url" || kind == "url_transparent" {
+            if kind == "url_transparent" {
+                let v = f.info.value()
+                let clip = f.info.has("section_start") || f.info.has("section_end")
+                if v is .Object { keys, values } { for k in 0..keys.len() {
+                    if " _type url ie_key ".contains(" ${keys[k]} ") || (!clip && " id extractor extractor_key ".contains(" ${keys[k]} ")) || values[k].is_null() || outer.has(keys[k]) { continue }
+                    outer.put(keys[k], values[k].clone())
+                } }
+            }
+            at = f.info.str("url")
+            continue
+        }
+        let v = outer.value()
+        if v is .Object { keys, values } { for k in 0..keys.len() { f.info.put(keys[k], values[k].clone()) } }
+        let e = extra.clone()
+        if !e.has("original_url") { e.put("original_url", vstr(url)) }
+        if kind == "playlist" || kind == "multi_video" { return c.playlist(mut f, e, at)? }
+        if c.wait_more(f)? { continue }
+        return .Some(c.video(f, e, at)?)
+    }
+}
+/// Waits for a scheduled stream. True when it's time to look again.
+priv fn Crew.wait_more(c: Crew, f: Found) -> bool needs { std.sys.Host } fails { Oops } {
+    if !c.o.has("wait") || formats_of(f.info).any({ x => x.str("protocol") != "mhtml" }) { return false }
+    let r = c.o.get("wait").split("-")
+    let lo = duration_text(r[0]) ?? fail oops("--wait-for-video takes seconds, such as 60 or 60-600")
+    let hi = if r.len() > 1 { duration_text(r[1]) ?? 1.0e9 } else { 1.0e9 }
+    let left = f.info.num("release_timestamp").map_or(lo, { move t => t - now_secs().to_f64() })
+    let s = left.max(lo).min(hi)
+    c.net.say("${shown(f.info.str("title"))} hasn't started. Looking again in ${span_text(s, ":")}")
+    wait_for(s)?
+    true
+}
+
+priv fn around(p: Info) -> Info {
+    let o = Info.new()
+    o.put("playlist", vstr(if p.str("title") != "" { p.str("title") } else { p.str("id") }))
+    for kv in ["playlist_count=playlist_count", "playlist_id=id", "playlist_title=title", "playlist_uploader=uploader", "playlist_uploader_id=uploader_id", "playlist_channel=channel", "playlist_channel_id=channel_id", "playlist_webpage_url=webpage_url"] {
+        let k = kv.split("=")
+        if p.get(k[1]) is .Some(v) { o.put(k[0], v.to_owned()) } else { o.put(k[0], .Null) }
+    }
+    o
+}
+
+priv fn Crew.playlist(mut c: Crew, mut f: Found, extra: Info, url: str) -> Option<Info> needs { std.sys.Host } fails { Oops } {
+    let p = f.info.clone()
+    p.fill(extra)
+    page_fields(mut p, url)
+    let me = p.str("webpage_url")
+    if c.lists.contains(me) { c.net.say("Skipping a playlist that contains itself"); return .None }
+    c.lists.insert(me.clone())
+    defer c.lists.remove(me)
+    common_fields(mut p, false)
+    let pics = sorted_thumbs(p)
+    if pics.len() > 0 { p.put("thumbnails", vlist(pics.map { x => x.value() })) }
+    let title = if p.str("title") != "" { shown(p.str("title")) } else { shown(p.str("id")) }
+    let items = c.o.get("items")
+    if items == "" && (c.o.has("start") || c.o.has("end")) { items = "${if c.o.has("start") { c.o.get("start") } else { "1" }}:${if c.o.get("end") == "-1" { "" } else { c.o.get("end") }}" }
+    let want = if items == "" { stretches("1:")? } else { stretches(items)? }
+    let feed = f.feed.take() ?? Feed.of([])
+    let lazy = c.o.has("lazy")
+    let need = reach(want)
+    // How much of the list must be known before starting.
+    let more = true
+    while more && !(lazy || need is .Some(n) && feed.ready.len() >= n) { more = c.tube.more(mut feed)? }
+    let entries: Vec<(u64, Info)> = []
+    if !lazy { for k in positions(want, feed.ready.len()) { entries.push((k, feed.ready[k - 1].clone())) } }
+    if !p.has("playlist_count") && !more { p.put("playlist_count", vint(feed.ready.len())) }
+    c.net.say(if lazy { title.clone() } else { "$title: ${entries.len()}${if p.int("playlist_count") > entries.len() { " of ${p.int("playlist_count")}" } else { "" }} ${if entries.len() == 1 { "entry" } else { "entries" }}" })
+    let shared = around(p)
+    let whole = p.clone()
+    whole.fill(shared)
+    whole.put("playlist_index", vint(0))
+    whole.put("n_entries", vint(entries.len()))
+    let biggest: u64 = 0
+    for e in entries { biggest = std.num.max(biggest, e.0) }
+    whole.put("__last_playlist_index", vint(biggest))
+    let raw: Vec<std.json.Value> = entries.map { e => e.1.value() }
+    if !c.o.has("no_pl_files") && !c.simulate {
+        if c.o.has("w_info") || c.o.has("comments") { let q = p.clone(); q.put("entries", vlist(raw)); let n = c.name("pl_infojson", whole)?; if n != "" && c.may_write(n, "playlist's info.json") { write_text(n, json_text(tidy_json(stamped(q), !c.o.has("raw_info")), true, 0))? } }
+        if c.o.has("w_description") && p.str("description") != "" { let n = c.name("pl_description", whole)?; if n != "" && c.may_write(n, "playlist's description") { write_text(n, p.str("description"))? } }
+        if c.o.has("w_thumb") && p.has("thumbnails") { let n = c.name("pl_thumbnail", whole)?; if n != "" { let _ = c.save_thumbs(p, n, n)? } }
+    }
+    if c.o.has("reverse") { entries.reverse() }
+    else if c.o.has("random") {
+        for k in 1..entries.len() {
+            let b = std.sys.Random.bytes(4) catch { e => fail oops("no random numbers: $e") }
+            let r = (b[0].to_u64() * 16777216 + b[1].to_u64() * 65536 + b[2].to_u64() * 256 + b[3].to_u64()) % (k + 1)
+            let x = entries[k].clone()
+            entries[k] = entries[r].clone()
+            entries[r] = x
+        }
+    }
+    let results: Vec<Info> = []
+    let bad: u64 = 0
+    let limit = c.o.num("max_errors", 1.0e18)?
+    let k: u64 = 0
+    let at: u64 = 0
+    loop {
+        if lazy {
+            // One position at a time, fetching pages only when they're needed.
+            at = at + 1
+            if need is .Some(n) && at > n { break }
+            while at > feed.ready.len() && more { more = c.tube.more(mut feed)? }
+            if at > feed.ready.len() { break }
+            if !positions(want, at).contains(at) { continue }
+            entries.push((at, feed.ready[at - 1].clone()))
+        }
+        if k >= entries.len() { break }
+        let e = entries[k].1.clone()
+        let x = shared.clone()
+        x.put("playlist_index", vint(entries[k].0))
+        x.put("playlist_autonumber", vint(k + 1))
+        if !lazy { x.put("n_entries", vint(entries.len())) ; x.put("__last_playlist_index", vint(biggest)) }
+        k = k + 1
+        let seen = e.clone()
+        seen.fill(x)
+        if c.unwanted(seen, true)? is .Some(why) { c.net.say("Skipping: $why"); continue }
+        if entries.len() > 1 { c.net.say("${if lazy { "Entry $k" } else { "[$k/${entries.len()}]" }} ${shown(e.str("title"))}") }
+        let ran: Result<Option<Info>, Oops> = try {
+            if c.o.has("flat") && !e.on("_open") && e.str("_type").starts_with("url") {
+                let flat = e.clone()
+                flat.fill(x)
+                page_fields(mut flat, e.str("url"))
+                if flat.str("ie_key") != "" { flat.put("extractor_key", vstr(flat.str("ie_key"))); flat.put("extractor", vstr(if flat.str("ie_key") == "Youtube" { "youtube" } else { "youtube:tab" })) }
+                c.stage("pre_process", mut flat)?
+                common_fields(mut flat, false)
+                c.show(flat)?
+                if c.o.has("force_archive") { c.remember(flat)? }
+                .Some(e)
+            } else if e.str("_type").starts_with("url") {
+                if e.str("_type") == "url_transparent" { let v = e.value(); if v is .Object { keys, values } { for q in 0..keys.len() { if !" _type url ie_key id ".contains(" ${keys[q]} ") { x.put(keys[q], values[q].clone()) } } } }
+                // Entries don't get to say what the playlist said about itself.
+                c.url(e.str("url"), x)?
+            } else {
+                .Some(c.video(Found { info: e.clone() }, x, me)?)
+            }
+        }
+        match ran {
+            .Ok(r) => { if r is .Some(i) { if !i.has("__skipped") && (c.o.has("json_one") || c.o.get("concat") == "always" || (c.o.get("concat") != "never" && p.str("_type") == "multi_video")) { results.push(i) } } }
+            .Err(err) => {
+                if err.stop || err.halt { fail err }
+                bad = bad + 1
+                c.trouble(err)?
+                if bad.to_f64() >= limit { c.net.say("Giving up on $title after $bad failures"); break }
+            }
+        }
+    }
+    p.put("entries", vlist(results.map { i => i.value() }))
+    if !lazy { p.put("requested_entries", vlist(entries.map { e => vint(e.0) })) }
+    c.print_for("playlist", p)?
+    c.meta("playlist", mut p)?
+    if results.len() > 0 && !c.simulate && !c.o.has("skip") && c.o.get("concat") != "never" && c.o.get("concat") != "" {
+        let files: Vec<str> = []
+        for r in results { for d in all_at(r.value(), "requested_downloads.0.filepath") { files.push(d.as_str() ?? "") } }
+        if bad > 0 || files.len() < results.len() { fail oops("not joining the playlist, because some downloads failed") }
+        let w = whole.clone()
+        let ext = split_ext(files[0]).1
+        if files.any({ q => split_ext(q).1 != ext }) { ext = "mkv" }
+        w.put("ext", vstr(ext))
+        let out = c.name("pl_video", w)?
+        c.join_all(files, out)?
+        c.tell(out)
+    }
+    c.run_exec("playlist", p)?
+    .Some(p)
+}
+
+/// Reports a failure and counts it. With --abort-on-error, it ends the run.
+pub fn Crew.trouble(mut c: Crew, e: Oops) needs { std.sys.Host } fails { Oops } {
+    c.failed = c.failed + 1
+    std.sys.Stdio.eprintln("error: ${e.msg}")
+    if c.o.get("errors") == "none" { fail Oops { msg: "stopping there, because of --abort-on-error", stop: true } }
+}

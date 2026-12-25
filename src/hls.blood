@@ -1,0 +1,250 @@
+/// HLS playlists (RFC 8216): variants, segments, byte ranges and AES-128.
+namespace bdlp
+
+/// Splits `A=1,B="x,y"` into pairs, with quotes removed.
+pub fn attrs(s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let b: [u8] = s
+    let at: u64 = 0
+    while at < b.len() {
+        let eq = at
+        while eq < b.len() && b[eq] != 61 { eq = eq + 1 }
+        if eq >= b.len() { break }
+        let from = eq + 1
+        let end = from
+        let quoted = from < b.len() && b[from] == 34
+        if quoted {
+            from = from + 1
+            end = from
+            while end < b.len() && b[end] != 34 { end = end + 1 }
+        } else {
+            while end < b.len() && b[end] != 44 { end = end + 1 }
+        }
+        out.push((s[at..eq].trim(), s[from..end].clone()))
+        at = end
+        while at < b.len() && b[at] != 44 { at = at + 1 }
+        at = at + 1
+    }
+    out
+}
+
+priv fn attr(xs: Vec<(str, str)>, name: str) -> str {
+    for x in xs { if x.0 == name { return x.1.clone() } }
+    ""
+}
+
+/// Fills in `vcodec`, `acodec` and `dynamic_range` from a codecs string such as `avc1.64,mp4a.40.2`.
+pub fn put_codecs(mut f: Info, codecs: str) {
+    let v = ""
+    let a = ""
+    let hdr = ""
+    let all: Vec<str> = []
+    for raw in codecs.split(",") {
+        let full: str = raw.trim()
+        if full == "" { continue }
+        all.push(full.clone())
+        let parts: Vec<str> = full.split(".").map { p => unpadded(p) }
+        let kind = std.text.ascii_lower_str(parts[0])
+        if " avc1 avc2 avc3 avc4 vp9 vp8 hev1 hev2 h263 h264 mp4v hvc1 av1 theora dvh1 dvhe ".contains(" $kind ") {
+            if v == "" {
+                v = full.clone()
+                if kind == "dvh1" || kind == "dvhe" { hdr = "DV" }
+                else if kind == "av1" && parts.len() > 3 && parts[3] == "10" { hdr = "HDR10" }
+                else if kind == "vp9" && parts.len() > 1 && parts[1] == "2" { hdr = "HDR10" }
+            }
+        } else if " flac mp4a opus vorbis mp3 aac ac-4 ac-3 ec-3 eac3 dtsc dtse dtsh dtsl alac ".contains(" $kind ") { if a == "" { a = full.clone() } }
+    }
+    if v != "" || a != "" {
+        f.put("vcodec", vstr(if v == "" { "none" } else { v }))
+        f.put("acodec", vstr(if a == "" { "none" } else { a }))
+        f.text("dynamic_range", hdr)
+    } else if all.len() == 2 {
+        f.put("vcodec", vstr(all[0]))
+        f.put("acodec", vstr(all[1]))
+    }
+}
+/// Drops the zeros in front of a number inside a codec name: `av01` is `av1`, `02` is `2`.
+priv fn unpadded(s: str) -> str {
+    let b: [u8] = s
+    let out: str = ""
+    for i in 0..b.len() {
+        let lead = b[i] == '0' && i + 1 < b.len() && std.text.is_ascii_digit(b[i + 1]) && (i == 0 || !std.text.is_ascii_digit(b[i - 1]))
+        if !lead && b[i] < 128 { std.text.push_byte(mut out, b[i]) }
+    }
+    out
+}
+
+/// The formats in a master playlist, and its subtitles as `lang` -> playlist URL. A plain media
+/// playlist gives a single format.
+pub fn hls_formats(text: str, url: str) -> (Vec<Info>, Vec<(str, str, str)>) fails { Oops } {
+    if !text.trim_start().starts_with("#EXTM3U") { fail oops("that isn't an HLS playlist") }
+    let out: Vec<Info> = []
+    let subs: Vec<(str, str, str)> = []
+    // Audio groups that are separate playlists: the videos using them have no sound of their own.
+    let apart: Vec<str> = []
+    let lines = std.text.lines(text)
+    for l in lines {
+        if !l.starts_with("#EXT-X-MEDIA:") { continue }
+        let a = attrs(cut(l, 13, l.len()))
+        let uri = attr(a, "URI")
+        if uri == "" { continue }
+        if attr(a, "TYPE") == "SUBTITLES" { subs.push((attr(a, "LANGUAGE"), resolve(url, uri), attr(a, "NAME"))) }
+        if attr(a, "TYPE") != "AUDIO" { continue }
+        apart.push(attr(a, "GROUP-ID"))
+        let f = Info.new()
+        f.put("format_id", vstr("hls-audio-${attr(a, "GROUP-ID")}${if attr(a, "NAME") != "" { "-${attr(a, "NAME")}" } else { "" }}"))
+        f.put("url", vstr(resolve(url, uri)))
+        f.put("ext", vstr("mp4"))
+        f.text("language", attr(a, "LANGUAGE"))
+        f.text("format_note", attr(a, "NAME"))
+        f.put("vcodec", vstr("none"))
+        f.put("protocol", vstr("m3u8_native"))
+        f.put("manifest_url", vstr(url))
+        f.put("_group", vstr(attr(a, "GROUP-ID")))
+        out.push(f)
+    }
+    let pending: Option<Vec<(str, str)>> = .None
+    let n: u64 = 0
+    for l in lines {
+        if l.starts_with("#EXT-X-STREAM-INF:") {
+            pending = .Some(attrs(cut(l, 18, l.len())))
+            continue
+        }
+        if l.trim().len() == 0 || l.starts_with("#") { continue }
+        let .Some(a) = pending.take() else { continue }
+        let f = Info.new()
+        let res = attr(a, "RESOLUTION").split("x")
+        let height = if res.len() == 2 { digits(res[1]) ?? 0 } else { 0 }
+        let rate = attr(a, "AVERAGE-BANDWIDTH")
+        if rate == "" { rate = attr(a, "BANDWIDTH") }
+        let kbps = (number(rate) ?? 0.0) / 1000.0
+        f.put("format_id", vstr(if height > 0 { "hls-$height" } else if kbps > 0.0 { "hls-${kbps.to_u64()}k" } else { "hls-$n" }))
+        n = n + 1
+        f.put("url", vstr(resolve(url, l.trim())))
+        f.put("ext", vstr("mp4"))
+        f.put("protocol", vstr("m3u8_native"))
+        f.put("manifest_url", vstr(url))
+        if kbps > 0.0 { f.put("tbr", vnum(kbps)) }
+        if res.len() == 2 { f.count("width", digits(res[0]) ?? 0) }
+        f.count("height", height)
+        if number(attr(a, "FRAME-RATE")) is .Some(x) { f.put("fps", vnum(x)) }
+        put_codecs(mut f, attr(a, "CODECS"))
+        if attr(a, "AUDIO") != "" && apart.contains(attr(a, "AUDIO")) && (height > 0 || f.str("vcodec") != "none") {
+            // The sound of these is in the group; tell the group what it holds.
+            for k in 0..out.len() { if out[k].str("format_id").starts_with("hls-audio-${attr(a, "AUDIO")}") && !out[k].has("acodec") && f.has("acodec") && f.str("acodec") != "none" { out[k].put("acodec", vstr(f.str("acodec"))) } }
+            f.put("acodec", vstr("none"))
+            f.put("_wants", vstr(attr(a, "AUDIO")))
+        }
+        let spoken = attr(a, "YT-EXT-AUDIO-CONTENT-ID").split(".")[0].clone()
+        f.text("language", spoken)
+        if attr(a, "VIDEO-RANGE") == "PQ" { f.put("dynamic_range", vstr("HDR10")) }
+        if attr(a, "VIDEO-RANGE") == "HLG" { f.put("dynamic_range", vstr("HLG")) }
+        out.push(f)
+    }
+    if out.len() == 0 {
+        let f = Info.new()
+        f.put("format_id", vstr("hls"))
+        f.put("url", vstr(url))
+        f.put("ext", vstr("mp4"))
+        f.put("protocol", vstr("m3u8_native"))
+        out.push(f)
+    }
+    // Sound playlists don't say how good they are, but better pictures come with better sound.
+    let ranked: Vec<(u64, str)> = []
+    for f in out { if f.str("_wants") != "" { ranked.push(((f.num("tbr") ?? 0.0).to_u64(), f.str("_wants"))) } }
+    ranked.sort_by_key({ r => r.0 })
+    let groups: Vec<str> = []
+    for r in ranked { if !groups.contains(r.1) { groups.push(r.1.clone()) } }
+    for i in 0..out.len() {
+        let g = out[i].str("_group")
+        if groups.len() > 1 && g != "" {
+            for k in 0..groups.len() {
+                if groups[k] != g { continue }
+                out[i].put("source_preference", vint(k))
+                let word = if k + 1 == groups.len() { "high" } else if k == 0 { "low" } else { "" }
+                if word != "" { let n = out[i].str("format_note"); out[i].put("format_note", vstr(if n == "" { word.clone() } else { "$n, $word" })) }
+            }
+        }
+        out[i].drop("_group")
+        out[i].drop("_wants")
+    }
+    // Same-sized variants get a number to tell them apart.
+    for i in 0..out.len() {
+        let id = out[i].str("format_id")
+        let twins: u64 = 0
+        for k in 0..i { if out[k].str("format_id") == id { twins = twins + 1 } }
+        if twins > 0 { out[i].put("format_id", vstr("$id-${(out[i].num("tbr") ?? twins.to_f64()).to_u64()}k")) }
+    }
+    (out, subs)
+}
+
+/// A media playlist: its files in order, and whether the stream has ended.
+pub struct Playlist { segs: Vec<Segment>, ended: bool, target: f64 }
+
+pub struct Segment { url: str, from: u64 = 0, len: u64 = 0, ranged: bool = false, key: str = "", iv: Vec<u8> = [], init: bool = false, seq: u64 = 0, secs: f64 = 0.0, gap: bool = false }
+
+priv fn seq_iv(seq: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(8, 0u8)
+    v.push_u64_be(seq)
+    v
+}
+
+/// The files of a media playlist in order, `EXT-X-MAP` headers included.
+pub fn hls_segments(text: str, url: str) -> Playlist fails { Oops } {
+    if !text.trim_start().starts_with("#EXTM3U") { fail oops("that isn't an HLS playlist") }
+    let secs: f64 = 0.0
+    let target: f64 = 5.0
+    let gap = false
+    let out: Vec<Segment> = []
+    let seq: u64 = 0
+    let key: str = ""
+    let iv: Vec<u8> = []
+    let range: Option<(u64, u64)> = .None
+    let next_from: u64 = 0
+    for raw in std.text.lines(text) {
+        let l = raw.trim()
+        if l.starts_with("#EXT-X-MEDIA-SEQUENCE:") { seq = digits(l[22..l.len()]) ?? 0 }
+        else if l.starts_with("#EXT-X-TARGETDURATION:") { target = number(l[22..l.len()]) ?? 5.0 }
+        else if l.starts_with("#EXTINF:") { secs = number(cut(l, 8, l.len()).split(",")[0]) ?? 0.0 }
+        else if l.starts_with("#EXT-X-GAP") { gap = true }
+        else if l.starts_with("#EXT-X-KEY:") {
+            let a = attrs(l[11..l.len()])
+            let method = attr(a, "METHOD")
+            key = ""
+            iv = []
+            if method == "AES-128" {
+                key = resolve(url, attr(a, "URI"))
+                let hex = attr(a, "IV")
+                if hex.len() == 34 { iv = std.text.from_hex(hex[2..34]) catch { _ => fail oops("bad IV in the playlist") } }
+            } else if method != "NONE" { fail oops("this video is DRM-protected ($method); bdlp can't download it") }
+        } else if l.starts_with("#EXT-X-MAP:") {
+            let a = attrs(l[11..l.len()])
+            let s = Segment { url: resolve(url, attr(a, "URI")), init: true, key: key.clone(), iv: if iv.len() == 16 { iv.clone() } else { seq_iv(seq) } }
+            if byte_range(attr(a, "BYTERANGE"), 0) is .Some(r) { s.len = r.0; s.from = r.1; s.ranged = true }
+            out.push(s)
+        } else if l.starts_with("#EXT-X-BYTERANGE:") {
+            range = byte_range(l[17..l.len()], next_from)
+        } else if l.len() > 0 && !l.starts_with("#") {
+            let s = Segment { url: resolve(url, l), key: key.clone(), iv: if iv.len() == 16 { iv.clone() } else { seq_iv(seq) }, seq, secs, gap }
+            gap = false
+            if range is .Some(r) {
+                s.len = r.0
+                s.from = r.1
+                s.ranged = true
+                next_from = r.0 + r.1
+            }
+            range = .None
+            seq = seq + 1
+            out.push(s)
+        }
+    }
+    Playlist { segs: out, ended: text.contains("#EXT-X-ENDLIST"), target }
+}
+
+/// `LEN@FROM` as `(len, from)`; without `@FROM` it continues at `next`.
+priv fn byte_range(s: str, next: u64) -> Option<(u64, u64)> {
+    let p = s.split("@")
+    let .Some(len) = digits(p[0]) else { return .None }
+    if len == 0 { return .None }
+    .Some((len, if p.len() > 1 { digits(p[1]) ?? 0 } else { next }))
+}
