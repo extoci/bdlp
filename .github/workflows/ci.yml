@@ -42,7 +42,7 @@ jobs:
       - name: Install Clang
         if: runner.os == 'Linux'
         run: |
-          sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/llvm.asc
+          sudo curl -fsSL --retry 5 https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/llvm.asc
           echo "deb https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update -qq
           sudo apt-get install -yqq clang-20 lld-20
@@ -50,14 +50,14 @@ jobs:
       - name: Install Blood
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL "$BLOOD_SOURCE/install.sh" -o "$RUNNER_TEMP/install.sh"
+          curl -fsSL --retry 5 "$BLOOD_SOURCE/install.sh" -o "$RUNNER_TEMP/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install Blood
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Invoke-WebRequest "$env:BLOOD_SOURCE/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1"
+          Invoke-WebRequest "$env:BLOOD_SOURCE/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 3 -OutFile "$env:RUNNER_TEMP/install.ps1"
           & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
 
