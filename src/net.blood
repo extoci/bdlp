@@ -144,7 +144,9 @@ priv fn common(n: Net, mut out: str, url: str, headers: [str], file: bool) {
 priv fn spawn(n: Net, config: str) -> std.sys.PipeChild needs { std.sys.Host } fails { Oops } {
     let path = "${n.tmp}/curl.conf"
     std.sys.Fs.write(path, std.bytes.of_str(config)) catch { e => fail oops("can't write $path: $e") }
-    let cmd = std.sys.command("curl")
+    // Windows' own understands every file name. Others, such as Git's, may come first on the PATH.
+    let own = "${std.sys.Env.var("SystemRoot") ?? ""}\\System32\\curl.exe"
+    let cmd = std.sys.command(if on_windows() && (std.sys.Fs.exists(own) ?? false) { own } else { "curl" })
     std.sys.arg(mut cmd, "-q")
     std.sys.arg(mut cmd, "-K")
     std.sys.arg(mut cmd, path)
