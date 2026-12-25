@@ -661,6 +661,7 @@ pub fn Crew.split(c: Crew, it: Item) needs { std.sys.Host } fails { Oops } {
 
 /// Stores a few fields in the file's extended attributes.
 pub fn Crew.xattrs(c: Crew, it: Item) needs { std.sys.Host } fails { Oops } {
+    if on_windows() { c.net.warn("--xattrs doesn't work on Windows"); return }
     let mac = std.os.target() is .MacOs
     let stamp = mtime_of(it.file)
     for kv in ["user.xdg.referrer.url=webpage_url", "user.dublincore.title=title", "user.dublincore.date=upload_date", "user.dublincore.contributor=uploader", "user.dublincore.format=format", "user.dublincore.description=description"] {
@@ -668,11 +669,6 @@ pub fn Crew.xattrs(c: Crew, it: Item) needs { std.sys.Host } fails { Oops } {
         let v = it.i.str(p[1])
         if v == "" { continue }
         if p[1] == "upload_date" && v.len() == 8 { v = "${cut(v, 0, 4)}-${cut(v, 4, 6)}-${cut(v, 6, 8)}" }
-        if on_windows() {
-            // The same thing there: a named stream inside the file.
-            std.sys.Fs.write("${it.file}:${p[0]}", std.bytes.of_str(v)) catch { e => c.net.warn("can't store ${p[1]}: $e") }
-            continue
-        }
         let cmd = std.sys.command(if mac { "xattr" } else { "setfattr" })
         let words: Vec<str> = if mac { ["-w", p[0].clone(), v.clone(), it.file.clone()] } else { ["-n", p[0].clone(), "-v", v.clone(), "--", it.file.clone()] }
         for a in words { std.sys.arg(mut cmd, a) }
