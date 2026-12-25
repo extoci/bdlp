@@ -44,7 +44,7 @@ pub fn run_tool(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Host } f
         }
     }
     let out = std.sys.PipeChild.close(move child) catch { e => fail oops("${base_name(cmd.program)} failed: $e") }
-    std.sys.Output { status: out.status, stdout: "${std.text.from_utf8_lossy(printed.view_of())}${out.stdout}", stderr: out.stderr.clone() }
+    std.sys.Output { status: out.status, stdout: "${printed_text(printed.view_of())}${out.stdout}", stderr: out.stderr.clone() }
 }
 pub fn went_well(o: std.sys.Output) -> bool { o.status is .Code { code: 0 } }
 

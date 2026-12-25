@@ -164,6 +164,12 @@ pub fn watch() -> std.sys.SignalWatcher needs { std.sys.Host } fails { Oops } {
     std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { e => fail oops("can't watch for Ctrl-C: $e") }
 }
 
+/// What a program printed. On Windows some end their lines with `\r\n`.
+pub fn printed_text(b: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(b)
+    if on_windows() { s.replace("\r\n", "\n") } else { s }
+}
+
 /// Reads what a child prints, for up to 0.3 s. False once it's done.
 pub fn listen(mut child: std.sys.PipeChild, mut out: std.bytes.Bytes) -> bool needs { std.sys.Host } {
     let got = child.read_within(mut out, 300_000_000) catch {
@@ -220,7 +226,7 @@ pub fn Net.ask(n: Net, url: str, headers: [str], post: Option<str>, extra: str) 
         }
     }
     let out = std.sys.PipeChild.close_exit(move child) catch { e => fail oops("curl failed: $e") }
-    let lines = std.text.from_utf8_lossy(printed.view_of()).split("\n")
+    let lines = printed_text(printed.view_of()).split("\n")
     let status = if lines.len() > 0 { digits(lines[0]) ?? 0 } else { 0 }
     let code = exit_code(out)
     let local = url.starts_with("file:") || url.starts_with("data:")
@@ -471,7 +477,7 @@ pub fn Net.download(n: Net, jobs: Vec<Job>, headers: [str], label: str) needs { 
             let _ = std.sys.PipeChild.close_exit(move child) catch { e => fail oops("curl failed: $e") }
 
             let ok: Set<u64> = Set.new()
-            for line in std.text.from_utf8_lossy(out.view_of()).split("\n") {
+            for line in printed_text(out.view_of()).split("\n") {
                 let f = line.split(" ")
                 if f.len() != 3 { continue }
                 let .Some(i) = digits(f[0]) else { continue }
