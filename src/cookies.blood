@@ -101,8 +101,9 @@ priv fn saved_password(b: Browser) -> Option<str> needs { std.sys.Process } {
     ask("kwallet-query", ["--read-password", "${b.kwallet} Safe Storage", "--folder", "${b.kwallet} Keys", "kdewallet"])
 }
 
-pub fn derive_key(password: str) -> Aes128 {
-    let rounds: u32 = if is_mac() { 1003 } else { 1 }
+/// How often the browser stirs its key, which depends on the system.
+pub fn key_rounds() -> u32 { if is_mac() { 1003 } else { 1 } }
+pub fn derive_key(password: str, rounds: u32) -> Aes128 {
     let key: Vec<u8> = std.crypto.pbkdf2_hmac_sha1(password, "saltysalt", rounds, 16) ?? Vec.filled(16, 0u8)
     Aes128.new(key.view_of())
 }
@@ -174,8 +175,8 @@ pub fn browser_cookies(spec: str, tmp: str, quiet: bool) -> str needs { std.sys.
     } catch { e => fail oops("can't read ${b.name}'s cookie store ($e)") }
     for tail in ["", "-wal", "-journal"] { std.sys.Fs.remove("$copy$tail") catch { std.sys.IoError { .. } => () } }
 
-    let basic = derive_key(if is_mac() { "" } else { "peanuts" })
-    let empty = derive_key("")
+    let basic = derive_key(if is_mac() { "" } else { "peanuts" }, key_rounds())
+    let empty = derive_key("", key_rounds())
     let saved: Option<Aes128> = .None
     let asked = false
     let out: str = "# Netscape HTTP Cookie File\n"
@@ -192,7 +193,7 @@ pub fn browser_cookies(spec: str, tmp: str, quiet: bool) -> str needs { std.sys.
             if tag == "v11" || (tag == "v10" && is_mac()) {
                 if !asked {
                     asked = true
-                    if saved_password(b) is .Some(p) { saved = .Some(derive_key(p)) }
+                    if saved_password(b) is .Some(p) { saved = .Some(derive_key(p, key_rounds())) }
                 }
                 let first: Option<Vec<u8>> = if saved is .Some(k) { open_value(k, host_key.view_of(), body, hashed) } else { .None }
                 if first is .Some(_) { first } else { open_value(empty, host_key.view_of(), body, hashed) }

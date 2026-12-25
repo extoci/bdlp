@@ -13,12 +13,16 @@ test "aes-128-cbc matches openssl" {
 }
 
 test "a cookie sealed for one host doesn't open for another" {
-    let k = derive_key("peanuts")
+    let k = derive_key("peanuts", 1)
     let ct = std.text.from_hex("a3c999045e826b9675c4f6efd36718ac607716481b40c352f67471dabe6595ea1fd8609b1e56579b0d85e697c1c7d301")?
     let .Some(v) = open_value(k, "example.com", ct.view_of(), true) else { return assert false }
     assert std.text.from_utf8_lossy(v.view_of()) == "hi there"
     assert !(open_value(k, "evil.com", ct.view_of(), true) is .Some(_))
-    assert !(open_value(derive_key("wrong"), "example.com", ct.view_of(), true) is .Some(_))
+    assert !(open_value(derive_key("wrong", 1), "example.com", ct.view_of(), true) is .Some(_))
+    // The same from a Mac.
+    let mac = std.text.from_hex("a87a84a31d59f9d17275636c00b779d5a88c7e564bed43261c74a29eeca44c799c6404dc083688579c025a13443be3a5")?
+    let .Some(m) = open_value(derive_key("peanuts", 1003), "example.com", mac.view_of(), true) else { return assert false }
+    assert std.text.from_utf8_lossy(m.view_of()) == "hi there"
 }
 
 test "cookie lines" {

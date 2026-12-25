@@ -5,7 +5,7 @@ set -eu
 bdlp=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 py=$(command -v python3 || command -v python)
 dir=$(mktemp -d)
-trap 'kill $server 2> /dev/null || true; rm -rf "$dir"' EXIT
+trap 'cd /; kill $server 2> /dev/null || true; wait $server 2> /dev/null || true; rm -rf "$dir"' EXIT
 cd "$dir"
 cat > server.py << 'PY'
 import http.server
