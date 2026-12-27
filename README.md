@@ -22,14 +22,26 @@ works. If a download stops, run the same command again and it continues.
 
 ## Installing
 
-Open the newest green run under [Actions](https://github.com/extoci/bdlp/actions/workflows/ci.yml), download
-the file for your system (you must be logged in to GitHub), and unzip it. It's one program; put it
-anywhere on your `PATH`.
+It's one program. On Linux (x86-64, Ubuntu 22.04 or newer) and macOS (Apple Silicon), put it anywhere on
+your `PATH`:
 
-- Linux (x86-64) and macOS (Apple Silicon): `chmod +x bdlp`. On macOS, also
-  `xattr -d com.apple.quarantine bdlp`, as the program isn't signed by a registered developer.
-- Windows (x86-64) is new, and Blood's own support for it is experimental. bdlp can't read browser logins
-  there yet; use `--cookies FILE`. `--xattrs` does nothing there.
+```sh
+mkdir -p ~/.local/bin
+# Linux
+curl -fL https://github.com/extoci/bdlp/releases/latest/download/bdlp-linux-x64.tar.gz | tar -xz -C ~/.local/bin
+# macOS
+curl -fL https://github.com/extoci/bdlp/releases/latest/download/bdlp-macos-arm64.tar.gz | tar -xz -C ~/.local/bin
+```
+
+If you download it with a browser on macOS instead, also run `xattr -d com.apple.quarantine bdlp`, as the
+program isn't signed by a registered developer.
+
+On Windows (x86-64), download
+[bdlp.exe](https://github.com/extoci/bdlp/releases/latest/download/bdlp.exe) and run it from a terminal.
+Windows is new here, and Blood's own support for it is experimental. bdlp can't read browser logins there
+yet; use `--cookies FILE`. `--xattrs` does nothing there. SmartScreen may warn, as the program isn't signed.
+
+[All releases](https://github.com/extoci/bdlp/releases)
 
 ## What you need
 

@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -73,3 +74,33 @@ jobs:
             bdlp
             bdlp.exe
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: built
+      - name: Check that the tag is the program's version
+        run: |
+          chmod +x built/bdlp-linux-x64/bdlp
+          test "v$(built/bdlp-linux-x64/bdlp --version)" = "$TAG"
+      - name: Publish
+        run: |
+          mkdir out
+          for name in linux-x64 macos-arm64; do
+            chmod +x "built/bdlp-$name/bdlp"
+            tar -czf "out/bdlp-$name.tar.gz" -C "built/bdlp-$name" bdlp
+          done
+          mv built/bdlp-windows-x64/bdlp.exe out/bdlp.exe
+          (cd out && sha256sum -- * > SHA256SUMS)
+          gh release create "$TAG" out/* --verify-tag --title "bdlp ${TAG#v}" \
+            --notes "[How to install](https://github.com/$GH_REPO#installing)"
