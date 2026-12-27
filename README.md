@@ -38,8 +38,8 @@ program isn't signed by a registered developer.
 
 On Windows (x86-64), download
 [bdlp.exe](https://github.com/extoci/bdlp/releases/latest/download/bdlp.exe) and run it from a terminal.
-Windows is new here, and Blood's own support for it is experimental. bdlp can't read browser logins there
-yet; use `--cookies FILE`. `--xattrs` does nothing there. SmartScreen may warn, as the program isn't signed.
+Windows is new here, and Blood's own support for it is experimental. `--xattrs` does nothing there.
+SmartScreen may warn, as the program isn't signed.
 
 [All releases](https://github.com/extoci/bdlp/releases)
 
@@ -64,9 +64,19 @@ embedded YouTube or Vimeo player also work. Other sites don't.
 ## Logins
 
 YouTube doesn't let programs log in with a password. Log in with your browser and use `-b`, which reads
-cookies straight from the profile, also while the browser is open. It knows `helium`, `ardia`,
+cookies straight from the profile. It knows `helium`, `ardia`,
 `chromium`, `chrome` and `brave`. Without a profile name it takes the one used last. `--cookies
 FILE` reads a cookies.txt file, and never changes it.
+
+The first time, bdlp asks whether to remember your choice. If you say yes, it uses that browser without `-b`
+from then on. It never asks again. The answer is in `~/.config/bdlp/browser` (`%APPDATA%\bdlp\browser` on
+Windows): change it there, or delete it to be asked again. `--no-cookies-from-browser` leaves the login out
+once.
+
+On Linux and macOS the browser can stay open. On Windows, browsers let nobody else read their cookies while
+they run, so bdlp waits until you close it. With a remembered browser it doesn't wait, but says so and goes on
+without your login. Chrome and Brave lock their cookies to themselves on Windows, so use Helium or Ardia
+there, or `--cookies FILE`.
 
 If the cookies are locked with your desktop keyring, bdlp needs `secret-tool` (package
 `libsecret-tools`) or `kwallet-query`. On macOS it asks Keychain.
@@ -147,7 +157,7 @@ engine.
 | `hls`, `dash`, `mp4` | stream playlists and MP4 joining |
 | `ffmpeg`, `post`, `cuts` | everything after the download, SponsorBlock |
 | `select`, `sort`, `filter`, `template` | `-f`, `-S`, `--match-filters`, `-o` |
-| `cookies`, `aes` | browser profiles and cookie decryption |
+| `cookies`, `aes`, `dpapi` | browser profiles and cookie decryption |
 
 HTTP goes through curl because Blood's TLS is, in its authors' words, unaudited and not for
 production, and bdlp handles login cookies.

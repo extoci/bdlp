@@ -25,6 +25,24 @@ test "a cookie sealed for one host doesn't open for another" {
     assert std.text.from_utf8_lossy(m.view_of()) == "hi there"
 }
 
+test "cookies from Windows" {
+    // SHA-256 of the host and "b", sealed with AES-256-GCM by Python's cryptography.
+    let key = std.text.from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    let ct = std.text.from_hex("0707070707070707070707071da0b1e8f5fdff60f06e10609631c439bf0ed055e6d7137ebd835f52f99e43bb45348e07495261383ce35e7cba0829dc9a")?
+    let .Some(v) = open_value_gcm(key.view_of(), "127.0.0.1", ct.view_of(), true) else { return assert false }
+    assert std.text.from_utf8_lossy(v.view_of()) == "b"
+    assert !(open_value_gcm(key.view_of(), "evil.com", ct.view_of(), true) is .Some(_))
+    assert !(open_value_gcm(key.view_of(), "127.0.0.1", ct.view_of()[0..20], true) is .Some(_))
+    let last = ct.len() - 1
+    ct[last] = ct[last] ^ 1
+    assert !(open_value_gcm(key.view_of(), "127.0.0.1", ct.view_of(), true) is .Some(_))
+}
+
+test "browser names" {
+    assert browser_title("helium") == "Helium"
+    assert browser_title("ARDIA:Work") == "Ardia"
+}
+
 test "cookie lines" {
     assert unix_expiry(0) == 0
     assert unix_expiry(13_443_538_698_555_862) == 1_799_065_098

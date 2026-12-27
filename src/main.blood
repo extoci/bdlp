@@ -1,10 +1,10 @@
 /// bdlp: download video and audio from YouTube.
 namespace bdlp
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 /// curl settings and habits from the options.
-priv fn set_up(mut n: Net, o: Options) needs { std.sys.Host } fails { Oops } {
+priv fn set_up(mut n: Net, o: Options) needs { std.sys.Host, WinCrypt, std.Unsafe } fails { Oops } {
     n.quiet = o.has("quiet") || (!o.has("verbose") && ["print", "json", "json_one", "get_url", "get_title", "get_id", "get_thumb", "get_description", "get_duration", "get_filename", "get_format"].any({ k => o.has(k) }))
     n.warnings = !o.has("no_warnings")
     n.verbose = o.has("verbose")
@@ -60,7 +60,41 @@ priv fn set_up(mut n: Net, o: Options) needs { std.sys.Host } fails { Oops } {
         n.jar = std.sys.Fs.read_text(p) catch { _ => fail oops("can't read the cookies in $p") }
         if !n.jar.ends_with("\n") { n.jar.push("\n") }
     }
-    if o.get("browser") != "" { n.jar.push(browser_cookies(o.get("browser"), n.tmp, n.quiet)?) }
+    let from = o.get("browser")
+    if from != "" && from != "no" && (o.urls.len() > 0 || o.has("batch") || o.has("load_info")) {
+        let known = o.has("browser_known")
+        let r: Result<str, Oops> = try { browser_cookies(from, n.tmp, n.quiet, tty && !known)? }
+        match r {
+            .Ok(jar) => {
+                n.jar.push(jar)
+                if o.has("browser_new") && tty && !n.quiet && std.sys.Stdio.is_tty(0) && o.get("batch") != "-" { offer_to_remember(from) }
+            }
+            // Nobody asked for the login this time, and most videos don't need it.
+            .Err(e) => {
+                if !known || e.stop { fail e }
+                n.warn("going on without your login: ${e.msg}")
+            }
+        }
+    }
+}
+
+/// Asks once, ever, whether to use this browser from now on.
+priv fn offer_to_remember(spec: str) needs { std.sys.Host } {
+    let title = browser_title(spec)
+    std.sys.Stdio.write_err_bytes("Remember the choice to use $title? Then you don't need -b anymore. [Y/n] ") ?? ()
+    let line = std.bytes.Bytes.with_capacity(256)
+    let got = std.sys.Stdio.read_in_max(mut line, 256) ?? 0
+    // Ctrl-D isn't an answer.
+    if got == 0 { std.sys.Stdio.eprintln(""); return }
+    let a = std.text.ascii_lower_str(std.text.from_utf8_lossy(line.view_of()).trim())
+    let yes = a == "" || a.starts_with("y")
+    let file = choice_file()
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(cut(file, 0, file.len() - "/browser".len()))?
+        std.sys.Fs.write_atomic(file, if yes { "$spec\n" } else { "no\n" })?
+    }
+    if r is .Err(e) { std.sys.Stdio.eprintln("warning: couldn't save that in $file: $e"); return }
+    if yes { std.sys.Stdio.eprintln("bdlp now uses $title by itself. --no-cookies-from-browser leaves it out once; deleting $file undoes it.") }
 }
 
 priv fn batch_urls(o: Options) -> Vec<str> needs { std.sys.Host } fails { Oops } {
@@ -134,7 +168,7 @@ priv fn go(n: Net, o: Options) -> u8 needs { std.sys.Host } fails { Oops } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, WinCrypt, std.Unsafe } {
         let o = load_options(std.os.args()) catch { Oops { msg, .. } => { std.sys.Stdio.eprintln("error: $msg"); return 2 } }
         if o.has("help") { put_out(help_text()); return 0 }
         if o.has("version") { put_out("$VERSION\n"); return 0 }

@@ -248,7 +248,7 @@ priv const TABLE: str = r"# Common
 # Logins and YouTube
 --cookies|one|cookies|FILE|Use the logins in a cookies.txt file
 --no-cookies|none|cookies||
---no-cookies-from-browser|none|browser||
+--no-cookies-from-browser|is no|browser||Don't use a browser's logins this time
 -n --netrc|on|netrc||
 --mark-watched|on|watched||Add downloaded videos to your watch history
 --no-mark-watched|off|watched||
@@ -515,7 +515,7 @@ pub fn load_options(args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Env, 
     cli.read(args, 0)?
     let all: Vec<str> = []
     if !cli.has("no_config") {
-        let base = if on_windows() { slashed(std.sys.Env.var("APPDATA") ?? "") } else { std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${home()}/.config" }
+        let base = config_home()
         let user: Vec<str> = []
         for p in ["$base/bdlp/config", "$base/bdlp.conf"] {
             if user.len() == 0 && (std.sys.Fs.exists(p) ?? false) { user = config_words(p, 0)? }
@@ -525,12 +525,29 @@ pub fn load_options(args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Env, 
         all.append_move(user)
     }
     for p in cli.all("config") { all.append_move(config_words(p, 0)?) }
-    if all.len() == 0 { return cli }
-    all.append_cloned(args)
-    let o = Options.new()
-    o.read(all, 0)?
+    let o = cli.clone()
+    if all.len() > 0 {
+        all.append_cloned(args)
+        o = Options.new()
+        o.read(all, 0)?
+    }
+    if cli.has("no_config") { return o }
+    // The answer to an earlier "Remember the choice?".
+    let known: str = std.sys.Fs.read_text(choice_file()) ?? ""
+    known = known.trim()
+    if o.has("browser") || o.has("cookies") {
+        if known == "" && cli.has("browser") && o.get("browser") != "no" { o.set("browser_new", "1") }
+    } else if known != "" && known != "no" {
+        o.set("browser", known)
+        o.set("browser_known", "1")
+    }
     o
 }
+priv fn config_home() -> str needs { std.sys.Env } {
+    if on_windows() { slashed(std.sys.Env.var("APPDATA") ?? "") } else { std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${home()}/.config" }
+}
+/// Holds the browser to use without being told (`helium`, `ardia:work`), or `no`.
+pub fn choice_file() -> str needs { std.sys.Env } { "${config_home()}/bdlp/browser" }
 priv fn config_words(path: str, depth: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Oops } {
     if depth > 10 { fail oops("config files keep including each other at $path") }
     let text = if path == "-" { read_stdin()? } else {

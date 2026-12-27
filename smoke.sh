@@ -46,4 +46,36 @@ cat out
 file=$(ls "new folder")
 "$py" -c 'import sys; sys.exit(open(sys.argv[1], "rb").read() != bytes(range(256)) * 4096)' "new folder/$file"
 grep -q 'ran .*new folder.* & 100% clip' out
+
+# The same cookie from a made-up Helium profile. macOS keeps the key in Keychain, so not there.
+case "$(uname -s)" in
+MINGW* | MSYS*)
+    profile="imput/Helium/User Data"
+    sealed=0707070707070707070707071da0b1e8f5fdff60f06e10609631c439bf0ed055e6d7137ebd835f52f99e43bb45348e07495261383ce35e7cba0829dc9a
+    # Windows seals the key for whoever runs this.
+    key=$(powershell -NoProfile -Command 'Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("DPAPI") + [Security.Cryptography.ProtectedData]::Protect([byte[]](0..31), $null, "CurrentUser"))' | tr -d '\r\n')
+    export LOCALAPPDATA="$(cygpath -m "$dir")"
+    ;;
+Linux)
+    profile=net.imput.helium
+    sealed=2bb01eebe40ccff8b9d3b700273158b01eee6bedeecab4de6dba0816a56b0038d3dd57fac24bf9d72551272302fd9719
+    key=
+    export HELIUM_CONFIG_HOME="$dir"
+    ;;
+*) echo "smoke test passed"; exit ;;
+esac
+mkdir -p "$profile/Default/Network"
+printf '{"os_crypt":{"encrypted_key":"%s"}}' "$key" > "$profile/Local State"
+"$py" - "$profile/Default/Network/Cookies" "$sealed" << 'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE meta (key, value)")
+db.execute("INSERT INTO meta VALUES ('version', '24')")
+db.execute("CREATE TABLE cookies (host_key, name, value, encrypted_value, path, expires_utc, is_secure)")
+db.execute("INSERT INTO cookies VALUES ('127.0.0.1', 'a', '', ?, '/', 0, 0)", (b"v10" + bytes.fromhex(sys.argv[2]),))
+db.commit()
+db.close()
+PY
+"$bdlp" --ignore-config --retries 1 -b helium -o 'from helium.%(ext)s' "http://127.0.0.1:$(cat port)/page"
+[ -s "from helium.mp4" ]
 echo "smoke test passed"
