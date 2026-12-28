@@ -1,0 +1,162 @@
+/// How bdlp looks in a terminal. Anything that isn't one gets plain lines without colors.
+namespace bdlp
+
+pub const ROSE: str = "1;38;5;203"
+pub const LINK: str = "38;5;203"
+pub const MUTED: str = "38;5;245"
+pub const DIM: str = "38;5;242"
+pub const BOLD: str = "1"
+priv const OK: str = "1;38;5;71"
+priv const WARN: str = "1;38;5;178"
+priv const BAD: str = "1;38;5;196"
+
+/// `rich`: a terminal that can redraw its last line. `color`: colors are welcome too.
+pub struct Look { rich: bool = false, color: bool = false, width: u64 = 80 }
+
+/// Windows consoles need to be told that text is UTF-8 and that escapes aren't text.
+shareable extern service WinConsole {
+    @target(os: "windows")
+    fn handle(which: u32) -> u64 = "GetStdHandle";
+    @target(os: "windows")
+    fn mode(h: u64, mut out: u32) -> i32 = "GetConsoleMode";
+    @target(os: "windows")
+    fn set_mode(h: u64, mode: u32) -> i32 = "SetConsoleMode";
+    @target(os: "windows")
+    fn code_page() -> u32 = "GetConsoleOutputCP";
+    @target(os: "windows")
+    fn set_code_page(page: u32) -> i32 = "SetConsoleOutputCP";
+}
+
+/// Readies the console. Gives the code page to put back at the end, or 0.
+pub fn console_open() -> u32 needs { WinConsole } {
+    if !(std.os.target() is .Windows) { return 0 }
+    // Standard output and standard error are -11 and -12.
+    for which in [4294967285u32, 4294967284u32] {
+        let h = WinConsole.handle(which)
+        let m: u32 = 0
+        if WinConsole.mode(h, mut m) != 0 { let _ = WinConsole.set_mode(h, m | 4) }
+    }
+    let was = WinConsole.code_page()
+    if was != 0 && was != 65001 { let _ = WinConsole.set_code_page(65001); was } else { 0 }
+}
+pub fn console_close(was: u32) needs { WinConsole } {
+    if std.os.target() is .Windows && was != 0 { let _ = WinConsole.set_code_page(was) }
+}
+
+/// What standard output (1) or standard error (2) can show. `when`: `always`, `never`, `no_color` or "".
+pub fn Look.of(fd: i32, when: str) -> Look needs { std.sys.Host } {
+    let rich = std.sys.Stdio.is_tty(fd) && std.sys.Env.var("TERM") != .Some("dumb")
+    let color = if when == "always" { true } else if when == "never" || when == "no_color" || std.sys.Env.var_non_empty("NO_COLOR") is .Some(_) { false } else { rich }
+    let w = Look { rich, color }
+    if rich {
+        let at = std.os.from_raw(fd)
+        // It's only borrowed, so it isn't closed.
+        defer { let _ = std.os.into_raw(move at) }
+        let got = std.sys.Tty.winsize(at) catch { std.sys.IoError { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 } }
+        if got.cols >= 20 { w.width = got.cols.to_u64() }
+    }
+    w
+}
+
+pub fn Look.paint(l: Look, how: str, s: str) -> str { if l.color && s != "" { "\x1b[${how}m$s\x1b[0m" } else { s.clone() } }
+
+/// How many columns a character takes.
+priv fn cell(c: u32) -> u64 {
+    if c < 32 || (c >= 0x300 && c < 0x370) || (c >= 0x200b && c < 0x2010) || (c >= 0xfe00 && c < 0xfe10) { 0 }
+    else if (c >= 0x1100 && c < 0x1160) || (c >= 0x2e80 && c < 0xa4d0) || (c >= 0xac00 && c < 0xd7a4) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xfe30 && c < 0xfe70) || (c >= 0xff00 && c < 0xff61) || (c >= 0xffe0 && c < 0xffe7) || (c >= 0x1f300 && c < 0x1fb00) || (c >= 0x20000 && c < 0x3fffe) { 2 }
+    else { 1 }
+}
+/// Columns that `s` takes, not counting colors.
+pub fn cells(s: str) -> u64 {
+    let n: u64 = 0
+    let skip = false
+    for c in chars(s) {
+        if c == 27 { skip = true } else if skip { if c == 'm' { skip = false } } else { n = n + cell(c) }
+    }
+    n
+}
+/// `s`, without colors, cut off to fit `room` columns.
+pub fn fit(s: str, room: u64) -> str {
+    if cells(s) <= room { return s.clone() }
+    let out: str = ""
+    let n: u64 = 0
+    for c in chars(s) {
+        if n + cell(c) + 1 > room { break }
+        n = n + cell(c)
+        std.text.push_scalar(mut out, c)
+    }
+    "${out.trim_end()}…"
+}
+/// `s` filled up with spaces to `width` columns.
+pub fn wide(s: str, width: u64) -> str { let n = cells(s); if n >= width { s.clone() } else { "$s${" ".repeat(width - n)}" } }
+
+/// `░▒▼ bdlp  ·  about`.
+pub fn Look.brand(l: Look, about: str) -> str {
+    let mark = if l.color { "${l.paint("38;5;52", "░")}${l.paint("38;5;124", "▒")}${l.paint("38;5;196", "▼")}" } else { "▼" }
+    "$mark ${l.paint(BOLD, "bdlp")}${if about == "" { "" } else { "  ${l.paint(DIM, "·")}  ${l.paint(MUTED, about)}" }}"
+}
+
+/// One line of the story: `kind` is `ok`, `warn`, `error`, `ask`, `busy` or "".
+pub fn Look.row(l: Look, kind: str, s: str) -> str {
+    let mark = match kind {
+        "ok" => l.paint(OK, "✓"), "warn" => l.paint(WARN, "!"), "error" => l.paint(BAD, "✕"),
+        "ask" => l.paint(ROSE, "?"), "busy" => l.paint(LINK, "◐"), _ => l.paint(DIM, "·"),
+    }
+    let text = if kind == "" || kind == "busy" { l.paint(MUTED, s) } else { s.clone() }
+    "  $mark  $text"
+}
+
+/// `s`, without colors, broken between words into lines of `room` columns that start with `indent`.
+pub fn wrap(s: str, room: u64, indent: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    for w in s.split(" ") {
+        let n = cells(w)
+        if at > 0 && at + 1 + n > room { out.push("\n$indent"); at = 0 }
+        if at > 0 { out.push(" "); at = at + 1 }
+        out.push(w)
+        at = at + n
+    }
+    out
+}
+
+/// A warning, an error and so on, wherever standard error goes.
+pub fn Look.tell(l: Look, kind: str, s: str) needs { std.sys.Host } {
+    if l.rich { std.sys.Stdio.write_err_bytes("\r\x1b[K${l.row(kind, if s.contains("\x1b") || s.contains("\n") { s.clone() } else { wrap(s, l.width.saturating_sub(6), "     ") })}\n") ?? (); return }
+    std.sys.Stdio.eprintln(if kind == "warn" { "warning: $s" } else if kind == "error" { "error: $s" } else { s.clone() })
+}
+
+/// `━━━━━━────` for `part` thousandths.
+pub fn Look.bar(l: Look, part: u64, width: u64) -> str {
+    let full = std.num.min(part, 1000) * width / 1000
+    "${l.paint(LINK, "━".repeat(full))}${l.paint(DIM, "─".repeat(width - full))}"
+}
+
+priv const LOGO: [str; 8] = [
+    "...3......1.........1..1.......",
+    "..333.....1.........1..1.......",
+    "..333.....1111...1111..1..1111.",
+    ".33223....1...1.1...1..1..1...1",
+    "3322223...1...1.1...1..1..1...1",
+    "3222221...1...1.1...1..1..1...1",
+    ".22211....1111...1111..1..1111.",
+    "..111.....................1....",
+]
+/// The big name, two rows of dots to a line.
+pub fn Look.logo(l: Look, about: str) -> str {
+    let out: str = ""
+    for k in 0..4 {
+        let a = chars(LOGO[k * 2])
+        let b = chars(LOGO[k * 2 + 1])
+        let line: str = "  "
+        for i in 0..a.len() {
+            let up = a[i]
+            let down = b[i]
+            let ink = if up != '.' { up } else { down }
+            let code = if i > 8 { BOLD } else if ink == '3' { "38;5;196" } else if ink == '2' { "38;5;160" } else { "38;5;88" }
+            line.push(if up == '.' && down == '.' { " " } else { l.paint(code, if up == '.' { "▄" } else if down == '.' { "▀" } else { "█" }) })
+        }
+        out.push("${line.trim_end()}\n")
+    }
+    "$out\n  ${l.paint(MUTED, about)}\n"
+}

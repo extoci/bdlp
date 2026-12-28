@@ -1,10 +1,22 @@
 /// bdlp: download video and audio from YouTube.
 namespace bdlp
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
+
+/// What `--color [STREAM:]WHEN` says about a stream.
+priv fn color_for(o: Options, stream: str) -> str {
+    let out: str = ""
+    for raw in o.all("color") {
+        let p = raw.split(":")
+        if p.len() < 2 { out = raw.clone() } else if p[0] == stream { out = p[1].clone() }
+    }
+    if out == "auto" { "" } else { out }
+}
 
 /// curl settings and habits from the options.
 priv fn set_up(mut n: Net, o: Options) needs { std.sys.Host, WinCrypt, std.Unsafe } fails { Oops } {
+    n.look = Look.of(2, color_for(o, "stderr"))
+    n.page = Look.of(1, color_for(o, "stdout"))
     n.quiet = o.has("quiet") || (!o.has("verbose") && ["print", "json", "json_one", "get_url", "get_title", "get_id", "get_thumb", "get_description", "get_duration", "get_filename", "get_format"].any({ k => o.has(k) }))
     n.warnings = !o.has("no_warnings")
     n.verbose = o.has("verbose")
@@ -60,14 +72,16 @@ priv fn set_up(mut n: Net, o: Options) needs { std.sys.Host, WinCrypt, std.Unsaf
         n.jar = std.sys.Fs.read_text(p) catch { _ => fail oops("can't read the cookies in $p") }
         if !n.jar.ends_with("\n") { n.jar.push("\n") }
     }
+    let busy = o.urls.len() > 0 || o.has("batch") || o.has("load_info")
+    if n.look.rich && !n.quiet && busy { std.sys.Stdio.eprintln(n.look.brand(if o.urls.len() > 1 { "${o.urls.len()} links" } else { VERSION })) }
     let from = o.get("browser")
-    if from != "" && from != "no" && (o.urls.len() > 0 || o.has("batch") || o.has("load_info")) {
+    if from != "" && from != "no" && busy {
         let known = o.has("browser_known")
-        let r: Result<str, Oops> = try { browser_cookies(from, n.tmp, n.quiet, tty && !known)? }
+        let r: Result<str, Oops> = try { browser_cookies(from, n, tty && !known)? }
         match r {
             .Ok(jar) => {
                 n.jar.push(jar)
-                if o.has("browser_new") && tty && !n.quiet && std.sys.Stdio.is_tty(0) && o.get("batch") != "-" { offer_to_remember(from) }
+                if o.has("browser_new") && tty && !n.quiet && std.sys.Stdio.is_tty(0) && o.get("batch") != "-" { offer_to_remember(n.look, from) }
             }
             // Nobody asked for the login this time, and most videos don't need it.
             .Err(e) => {
@@ -79,9 +93,9 @@ priv fn set_up(mut n: Net, o: Options) needs { std.sys.Host, WinCrypt, std.Unsaf
 }
 
 /// Asks once, ever, whether to use this browser from now on.
-priv fn offer_to_remember(spec: str) needs { std.sys.Host } {
+priv fn offer_to_remember(l: Look, spec: str) needs { std.sys.Host } {
     let title = browser_title(spec)
-    std.sys.Stdio.write_err_bytes("Remember the choice to use $title? Then you don't need -b anymore. [Y/n] ") ?? ()
+    std.sys.Stdio.write_err_bytes("${l.row("ask", "Remember the choice to use $title? Then you don't need -b anymore.")} ${l.paint(MUTED, "[Y/n]")} ") ?? ()
     let line = std.bytes.Bytes.with_capacity(256)
     let got = std.sys.Stdio.read_in_max(mut line, 256) ?? 0
     // Ctrl-D isn't an answer.
@@ -93,8 +107,10 @@ priv fn offer_to_remember(spec: str) needs { std.sys.Host } {
         std.sys.Fs.make_dir_all(cut(file, 0, file.len() - "/browser".len()))?
         std.sys.Fs.write_atomic(file, if yes { "$spec\n" } else { "no\n" })?
     }
-    if r is .Err(e) { std.sys.Stdio.eprintln("warning: couldn't save that in $file: $e"); return }
-    if yes { std.sys.Stdio.eprintln("bdlp now uses $title by itself. --no-cookies-from-browser leaves it out once; deleting $file undoes it.") }
+    if r is .Err(e) { l.tell("warn", "couldn't save that in $file: $e"); return }
+    let home = slashed(std.sys.Env.var_non_empty("HOME") ?? "")
+    let short = if home != "" && file.starts_with("$home/") { "~${cut(file, home.len(), file.len())}" } else { file.clone() }
+    if yes { l.tell("ok", "bdlp now uses $title by itself. --no-cookies-from-browser leaves it out once; deleting $short undoes it.") }
 }
 
 priv fn batch_urls(o: Options) -> Vec<str> needs { std.sys.Host } fails { Oops } {
@@ -140,7 +156,13 @@ priv fn go(n: Net, o: Options) -> u8 needs { std.sys.Host } fails { Oops } {
     urls.append_move(batch_urls(o)?)
     if urls.len() == 0 && !o.has("load_info") {
         if o.has("rm_cache") { return 0 }
-        std.sys.Stdio.eprintln("Give bdlp a URL. bdlp --help shows the options.")
+        let l = n.look
+        if !l.rich { std.sys.Stdio.eprintln("Give bdlp a URL. bdlp --help shows the options."); return 2 }
+        let s = "\n${l.logo("$VERSION  ·  videos from YouTube, without the pain")}\n"
+        for kv in [("bdlp URL", "best quality"), ("bdlp -r 1080 URL", "at most 1080p"), ("bdlp -x URL", "just the audio"), ("bdlp -F URL", "choose a format"), ("bdlp -b helium URL", "with your Helium logins"), ("bdlp \"big buck bunny\"", "search YouTube"), ("bdlp --help", "everything else")] {
+            s.push("    ${l.paint(LINK, wide(kv.0, 26))}${l.paint(MUTED, kv.1)}\n")
+        }
+        std.sys.Stdio.write_err_bytes("$s\n") ?? ()
         return 2
     }
     let c = Crew.open(n.clone(), o.clone())?
@@ -151,7 +173,7 @@ priv fn go(n: Net, o: Options) -> u8 needs { std.sys.Host } fails { Oops } {
     for u in urls {
         let r: Result<Option<Info>, Oops> = try { let at = c.typed_url(u)?; c.url(at, Info.new())? }
         match r {
-            .Ok(i) => { if c.o.has("json_one") && i is .Some(x) { put_out("${json_text(tidy_json(x, false), true, 0)}\n") } }
+            .Ok(i) => { if c.o.has("json_one") && i is .Some(x) { c.net.put("${json_text(tidy_json(x, false), true, 0)}\n") } }
             .Err(e) => {
                 if e.stop { fail e }
                 if e.halt {
@@ -163,17 +185,20 @@ priv fn go(n: Net, o: Options) -> u8 needs { std.sys.Host } fails { Oops } {
             }
         }
     }
-    if c.failed > 1 { std.sys.Stdio.eprintln("${c.failed} failed") }
+    if c.net.look.rich && !c.net.quiet { std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () }
+    if c.failed > 1 { if c.net.look.rich { c.net.look.tell("error", "${c.failed} failed") } else { std.sys.Stdio.eprintln("${c.failed} failed") } }
     if c.failed > 0 { 1 } else if halted { 101 } else { 0 }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, WinCrypt, std.Unsafe } {
-        let o = load_options(std.os.args()) catch { Oops { msg, .. } => { std.sys.Stdio.eprintln("error: $msg"); return 2 } }
-        if o.has("help") { put_out(help_text()); return 0 }
+    provide { std.sys.Host, WinCrypt, WinConsole, std.Unsafe } {
+        let was = console_open()
+        defer console_close(was)
+        let o = load_options(std.os.args()) catch { Oops { msg, .. } => { Look.of(2, "").tell("error", msg); return 2 } }
+        if o.has("help") { put_out(help_text(Look.of(1, color_for(o, "stdout")))); return 0 }
         if o.has("version") { put_out("$VERSION\n"); return 0 }
         if o.has("sites") { put_out("youtube\nyoutube:playlist\nyoutube:tab\nyoutube:search\nyoutube:music\nyoutube:clip\nvimeo\ngeneric\n"); return 0 }
-        let n = Net.open(o.has("quiet")) catch { Oops { msg, .. } => { std.sys.Stdio.eprintln("error: $msg"); return 1 } }
+        let n = Net.open(o.has("quiet")) catch { Oops { msg, .. } => { Look.of(2, "").tell("error", msg); return 1 } }
         let code: Result<u8, Oops> = try {
             set_up(mut n, o)?
             if o.has("rm_cache") { let dir = cache_dir(o); if dir != "" && have(dir) { n.say("Deleting $dir"); std.sys.Fs.remove_tree(dir) catch { e => fail oops("can't delete $dir: $e") } } }
@@ -183,8 +208,8 @@ pub fn main() -> u8 {
         match code {
             .Ok(c) => c
             .Err(e) => {
-                if e.halt { std.sys.Stdio.eprintln("Stopping: ${e.msg}"); return 101 }
-                std.sys.Stdio.eprintln(if e.stop { e.msg.clone() } else { "error: ${e.msg}" })
+                if e.halt { n.look.tell("", "Stopping: ${e.msg}"); return 101 }
+                if e.stop && !n.look.rich { std.sys.Stdio.eprintln(e.msg) } else { n.look.tell(if e.stop { "warn" } else { "error" }, e.msg) }
                 if e.stop && !e.msg.contains("--abort-on-error") { 130 } else { 1 }
             }
         }

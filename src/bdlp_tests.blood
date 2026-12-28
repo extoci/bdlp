@@ -205,3 +205,15 @@ test "quoting for cmd.exe" {
     assert cmd_quote("say \"hi\" 100%") == "\"say \"\"hi\"\" 100%%cd:~,%\""
     assert cmd_quote("C:\\x\\") == "\"C:\\x\\\\\""
 }
+
+test "terminal text" {
+    let plain = Look {}
+    let l = Look { rich: true, color: true, width: 40 }
+    assert plain.paint(BOLD, "x") == "x" && l.paint(BOLD, "x") == "\x1b[1mx\x1b[0m"
+    assert cells(l.paint(ROSE, "ab")) == 2 && cells("日本") == 4 && cells("e\u{301}") == 1
+    assert fit("abcdef", 6) == "abcdef" && fit("abcdef", 4) == "abc…" && cells(fit("日本語日本語", 6)) <= 6
+    assert wrap("one two three", 7, "  ") == "one two\n  three" && wrap("averylongword b", 5, "") == "averylongword\nb"
+    assert wide("日", 4) == "日  "
+    assert plain.bar(500, 10) == "━━━━━─────" && plain.bar(2000, 4) == "━━━━"
+    assert !help_text(plain).contains("\x1b") && help_text(l).contains("\x1b")
+}

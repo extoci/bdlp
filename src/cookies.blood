@@ -187,7 +187,7 @@ pub fn browser_title(spec: str) -> str {
 
 /// Copies the store. On Windows a running browser lets nobody else open it, so with `wait` this
 /// goes on once the browser is closed.
-priv fn copy_store(b: Browser, store: str, copy: str, wait: bool) needs { std.sys.Host } fails { Oops } {
+priv fn copy_store(n: Net, b: Browser, store: str, copy: str, wait: bool) needs { std.sys.Host } fails { Oops } {
     let told = false
     while true {
         let r = try std.sys.Fs.copy_file(store, copy)
@@ -195,14 +195,14 @@ priv fn copy_store(b: Browser, store: str, copy: str, wait: bool) needs { std.sy
         if !on_windows() { fail oops("can't read $store: $why") }
         let title = browser_title(b.name)
         if !wait { fail oops("$title keeps its logins locked while it's open. Close it and try again ($why)") }
-        if !told { std.sys.Stdio.eprintln("$title keeps its logins locked while it's open. Close it and bdlp goes on. Ctrl-C stops.") }
+        if !told { n.look.tell("warn", "$title keeps its logins locked while it's open. Close it and bdlp goes on. Ctrl-C stops.") }
         told = true
         wait_for(0.5)?
     }
 }
 
 /// All cookies of `spec` (`helium`, `ardia:work`, ...) as Netscape text.
-pub fn browser_cookies(spec: str, tmp: str, quiet: bool, wait: bool) -> str needs { std.sys.Host, WinCrypt, std.Unsafe } fails { Oops } {
+pub fn browser_cookies(spec: str, n: Net, wait: bool) -> str needs { std.sys.Host, WinCrypt, std.Unsafe } fails { Oops } {
     let want = spec.split(":")[0].clone()
     let profile: str = if spec.len() > want.len() { spec[want.len() + 1..spec.len()].clone() } else { "" }
     let all = browsers()
@@ -214,8 +214,8 @@ pub fn browser_cookies(spec: str, tmp: str, quiet: bool, wait: bool) -> str need
 
     // The browser keeps its store busy while it runs, so read a copy, with the log of
     // changes that aren't in the main file yet.
-    let copy = "$tmp/cookies.db"
-    copy_store(b, store, copy, wait)?
+    let copy = "${n.tmp}/cookies.db"
+    copy_store(n, b, store, copy, wait)?
     for tail in ["-wal", "-journal"] {
         if std.sys.Fs.exists("$store$tail") ?? false { std.sys.Fs.copy_file("$store$tail", "$copy$tail") catch { e => fail oops("can't read $store$tail: $e") } }
     }
@@ -277,8 +277,8 @@ pub fn browser_cookies(spec: str, tmp: str, quiet: bool, wait: bool) -> str need
             if is_mac() { "Keychain didn't give bdlp the key" } else { "its key is in your keyring: install secret-tool (libsecret-tools) and unlock the keyring" }
         } else if bound { "on Windows ${browser_title(b.name)} lets no other program read them. Use Helium, Ardia or --cookies FILE" } else { "unknown encryption" }
         if good == 0 { fail oops("couldn't decrypt any ${b.name} cookies: $how") }
-        std.sys.Stdio.eprintln("warning: skipped $locked ${b.name} cookies that wouldn't decrypt ($how)")
+        n.look.tell("warn", "skipped $locked ${b.name} cookies that wouldn't decrypt ($how)")
     }
-    if !quiet { std.sys.Stdio.eprintln("Using $good cookies from ${b.name} ($store)") }
+    if n.look.rich { n.did("Logged in with ${browser_title(b.name)} ${n.look.paint(MUTED, "($good cookie${if good == 1 { "" } else { "s" }})")}") } else { n.say("Using $good cookies from ${b.name} ($store)") }
     out
 }

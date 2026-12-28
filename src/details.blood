@@ -264,7 +264,7 @@ priv fn Tube.why_not(t: Tube, s: Seen) -> str {
 }
 
 pub fn Tube.video(mut t: Tube, url: str, id: str) -> Found needs { std.sys.Host } fails { Oops } {
-    t.net.say("YouTube: looking at $id")
+    t.net.step("YouTube: looking at $id")
     let s = t.look(url, id)?
     let page = "https://www.youtube.com/watch?v=$id"
     let trailer = s.word("playabilityStatus.errorScreen.playerLegacyDesktopYpcTrailerRenderer.trailerVideoId")

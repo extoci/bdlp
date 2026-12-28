@@ -222,7 +222,7 @@ pub fn Crew.with_ffmpeg(c: Crew, i: Info, out: str) needs { std.sys.Host } fails
         o.push(match ext { "aac" => "adts", "m4a" => "ipod", "mka" | "mkv" => "matroska", "ts" => "mpegts", "ogv" => "ogg", "weba" => "webm", _ => ext.clone() })
     }
     // Its progress is the only thing to look at meanwhile.
-    c.net.say("ffmpeg is downloading ${if end is .Some(e) { "${span_text(start, ":")} to ${span_text(e, ":")}" } else if start > 0.0 { "from ${span_text(start, ":")}" } else { "it" }}")
+    c.net.step("ffmpeg is downloading ${if end is .Some(e) { "${span_text(start, ":")} to ${span_text(e, ":")}" } else if start > 0.0 { "from ${span_text(start, ":")}" } else { "it" }}")
     let tmp = middle_ext(out, "temp")
     t.run("ffmpeg", ins, [Leg { path: tmp.clone(), opts: o }])?
     put_over(tmp, out)?
@@ -349,7 +349,7 @@ pub fn Crew.pour(c: Crew, f: Info, label: str) needs { std.sys.Host } fails { Oo
 
 /// Whether the start of a format can be downloaded.
 pub fn Crew.works(c: Crew, f: Info) -> bool needs { std.sys.Host } fails { Oops } {
-    c.net.say("Testing format ${f.str("format_id")}")
+    c.net.step("Testing format ${f.str("format_id")}")
     let hs = headers_of(f)
     let ok: Result<bool, Oops> = try {
         let url = f.str("url")

@@ -37,6 +37,8 @@ pub struct Net {
     strict: bool = false,
     warnings: bool = true, verbose: bool = false, traffic: bool = false, dump: bool = false, keep_pages: bool = false,
     show: Show,
+    /// What standard error and standard output can show.
+    look: Look = Look {}, page: Look = Look {},
 }
 
 pub struct Reply { status: u64, url: str, kind: str, head: str, body: Vec<u8> }
@@ -82,10 +84,22 @@ pub fn Net.close(n: Net) needs { std.sys.Host } {
     std.sys.Fs.remove_tree(n.tmp) catch { std.sys.IoError { .. } => () }
 }
 
-pub fn Net.warn(n: Net, msg: str) needs { std.sys.Host } { if n.warnings { std.sys.Stdio.eprintln("warning: $msg") } }
-pub fn Net.debug(n: Net, msg: str) needs { std.sys.Host } { if n.verbose { std.sys.Stdio.eprintln("[debug] $msg") } }
+pub fn Net.warn(n: Net, msg: str) needs { std.sys.Host } { if n.warnings { n.look.tell("warn", msg) } }
+pub fn Net.debug(n: Net, msg: str) needs { std.sys.Host } { if n.verbose { if n.look.rich { n.look.tell("", msg) } else { std.sys.Stdio.eprintln("[debug] $msg") } } }
 /// What bdlp is doing, unless it should be quiet.
-pub fn Net.say(n: Net, msg: str) needs { std.sys.Host } { if !n.quiet { std.sys.Stdio.eprintln(msg) } }
+pub fn Net.say(n: Net, msg: str) needs { std.sys.Host } { if !n.quiet { n.look.tell("", msg) } }
+/// Something that's happening now. In a terminal, whatever comes next takes its place.
+pub fn Net.step(n: Net, msg: str) needs { std.sys.Host } {
+    if n.quiet { return }
+    if n.look.rich && !n.verbose { std.sys.Stdio.write_err_bytes("\r\x1b[K${n.look.row("busy", fit(msg, n.look.width.saturating_sub(6)))}") ?? () } else { n.look.tell("busy", msg) }
+}
+/// Something that's finished. Only terminals hear about it, since elsewhere its start was enough.
+pub fn Net.did(n: Net, msg: str) needs { std.sys.Host } { if !n.quiet && n.look.rich { n.look.tell("ok", msg) } }
+/// Results, for standard output. A step that's still on the last line makes room.
+pub fn Net.put(n: Net, s: str) needs { std.sys.Host } {
+    if n.look.rich && n.page.rich { std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () }
+    put_out(s)
+}
 
 pub fn nap(secs: f64) needs { std.sys.Host } {
     if secs > 0.0 { std.sys.Clock.sleep(std.time.Duration { ns: (secs * 1.0e9).to_i64() }) }
@@ -378,12 +392,28 @@ pub fn Net.progress(n: Net, m: Standing) needs { std.sys.Host } {
         if n.show.title { std.sys.Stdio.write_err_bytes("\x1b]0;${shown(title)}\x07") ?? () }
         if n.show.template != "" { fill(n.show.template, all, Naming {}) catch { Oops { msg, .. } => msg } } else { "" }
     } else { "" }
+    if line == "" && n.look.rich && !n.show.newline { line = n.meter(m, percent) }
     if line == "" {
         let done = "${percent / 10}%"
         let speed = "${human(m.rate)}/s"
         line = if m.total > 0 { "${m.label}: $done of ${human(m.total)}, $speed, $eta left" } else if m.pieces > 1 { "${m.label}: $done, ${human(m.now)}, $speed" } else { "${m.label}: ${human(m.now)}, $speed" }
     }
     std.sys.Stdio.write_err_bytes(if n.show.newline { "$line\n" } else { "\r\x1b[K$line" }) ?? ()
+}
+/// The progress line of a terminal: `  ◐  video   ━━━━━────   42%  218.5 MiB  1.1 MiB/s  0:12 left`.
+priv fn Net.meter(n: Net, m: Standing, percent: u64) -> str needs { std.sys.Host } {
+    let l = n.look
+    let turn = ["◐", "◓", "◑", "◒"][(std.sys.Clock.wall().ns / 300_000_000).to_u64() % 4]
+    let sized = m.total > 0 || m.pieces > 1
+    let much = "${if sized { "${pad("${percent / 10}", 3, false, " ")}%  " } else { "" }}${human(if m.total > 0 { m.total } else { m.now })}"
+    let speed = if m.rate > 0 { "  ${human(m.rate)}/s" } else { "" }
+    let left = if m.rate > 0 && m.total > m.now { "  ${clock((m.total - m.now) / m.rate)} left" } else { "" }
+    let name = wide(m.label, 7)
+    let used = 5 + cells(name) + 2 + 2 + cells(much) + cells(speed) + cells(left) + 1
+    let room = std.num.min(l.width.saturating_sub(used), 28)
+    if room < 6 { return "  ${l.paint(LINK, turn)}  ${fit("$name $much$speed$left", l.width.saturating_sub(6))}" }
+    let bar = if sized { "${l.bar(percent, room)}  " } else { "" }
+    "  ${l.paint(LINK, turn)}  $name  $bar$much${l.paint(MUTED, speed)}${l.paint(DIM, left)}"
 }
 pub fn Net.progress_end(n: Net) needs { std.sys.Host } {
     if n.show.on && !n.show.newline { std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () }
@@ -461,7 +491,7 @@ pub fn Net.download(n: Net, jobs: Vec<Job>, headers: [str], label: str) needs { 
                 let more = listen(mut child, mut out)
                 if stopped(sig) {
                     std.sys.PipeChild.abort(move child)
-                    if n.show.on { std.sys.Stdio.write_err_bytes("\n") ?? () }
+                    if n.show.on && !n.look.rich { std.sys.Stdio.write_err_bytes("\n") ?? () }
                     fail Oops { msg: "stopped. Run the same command again to pick up where it left off", stop: true }
                 }
                 let t = std.sys.Clock.now()

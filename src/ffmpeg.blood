@@ -238,7 +238,7 @@ pub fn Tools.keyframes(t: Tools, who: str, path: str, times: Vec<f64>) -> str ne
     let texts: Vec<str> = []
     for x in times { let s = fixed(x, 6); if x > 0.0 && !texts.contains(s) { texts.push(s) } }
     let out = middle_ext(path, "keyframes.temp")
-    t.net.say("Re-encoding ${base_name(path)} so it can be cut exactly")
+    t.net.step("Re-encoding ${base_name(path)} so it can be cut exactly")
     let opts = copy_opts(false, split_ext(path).1)
     opts.push("-force_key_frames")
     opts.push(std.text.join(texts, ","))

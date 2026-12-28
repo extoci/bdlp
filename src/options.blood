@@ -485,19 +485,20 @@ priv fn with_first(args: Vec<str>, at: u64, extra: str) -> Vec<str> {
     out
 }
 
-pub fn help_text() -> str {
-    let out: str = "bdlp: download from YouTube, with Vimeo and plain media links on the side\n\nUsage: bdlp [options] URL...\n"
+pub fn help_text(l: Look) -> str {
+    let about = "download from YouTube, with Vimeo and plain media links on the side"
+    let out: str = "${if l.rich { "\n${l.logo(about)}" } else { "bdlp: $about\n" }}\n${l.paint(MUTED, "Usage:")} ${l.paint(LINK, "bdlp")} [options] URL...\n"
     for line in TABLE.split("\n") {
-        if line.starts_with("# ") { out.push("\n${cut(line, 2, line.len())}\n"); continue }
+        if line.starts_with("# ") { out.push("\n${l.paint(ROSE, cut(line, 2, line.len()))}\n"); continue }
         let f = line.split("|")
         if f.len() < 5 || f[4] == "" { continue }
         let names = f[0].split(" ")
         let left = if names.len() > 1 && names[0].len() == 2 { "${names[0]}, ${names[1]}" } else { "    ${names[0]}" }
-        if f[3] != "" { left = "$left ${f[3]}" }
-        left = "  $left"
-        if left.len() > 34 { out.push("$left\n"); left = "" }
+        left = "  ${l.paint(LINK, left)}"
+        if f[3] != "" { left = "$left ${l.paint(DIM, f[3])}" }
+        if cells(left) > 34 { out.push("$left\n"); left = "" }
         let at: u64 = 0
-        let room: str = pad(left, 36, true, " ")
+        let room: str = wide(left, 36)
         for w in f[4].split(" ") {
             if at > 0 && at + w.len() > 62 { out.push("${room.trim_end()}\n"); room = " ".repeat(36); at = 0 }
             room.push(if at > 0 { " $w" } else { w })

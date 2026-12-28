@@ -154,7 +154,7 @@ priv fn Tube.talk(t: Tube, mut k: Talk, next: Option<Info>, parent: str, depth: 
                     let .Some(h) = jat(x, "commentsHeaderRenderer") else { continue }
                     if count_at(h, "countText commentsCount") is .Some(n) {
                         k.about = .Some(n)
-                        t.net.say("YouTube: reading about $n comments")
+                        t.net.step("YouTube: reading about $n comments")
                     }
                     let newest = t.arg("comment_sort") != "top"
                     let menu = jat(h, "sortMenu.sortFilterSubMenuRenderer.subMenuItems.${if newest { 1u64 } else { 0u64 }}") ?? continue
@@ -180,7 +180,7 @@ priv fn Tube.talk(t: Tube, mut k: Talk, next: Option<Info>, parent: str, depth: 
         } }
         head = false
         page = page + 1
-        if parent == "" && page % 10 == 0 { t.net.say("YouTube: ${k.out.len()} comments so far") }
+        if parent == "" && page % 10 == 0 { t.net.step("YouTube: ${k.out.len()} comments so far") }
     }
 }
 

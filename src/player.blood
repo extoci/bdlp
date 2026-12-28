@@ -1,6 +1,6 @@
 /// Getting answers out of YouTube's player script, which only runs in a JavaScript engine.
 ///
-/// `build.sh` puts one behind the end of the bdlp program: `js/engine.js`, compiled by Bun. Without
+/// `build.sh` puts one behind the end of the bdlp program: `js/engine.c`, which is QuickJS. Without
 /// it, bdlp asks an installed Bun, Deno or Node. The script comes from YouTube and is treated as
 /// untrusted: the built-in engine runs it in a world without files, network or programs, node runs
 /// without permission to write files or start programs, deno without any permission at all.
@@ -8,7 +8,7 @@ namespace bdlp
 
 pub struct Runtime { name: str, path: str, args: Vec<str> }
 
-/// The environment for the built-in engine: some variables change what a program made by Bun does.
+/// The environment for the built-in engine: just what Windows needs to start a program.
 priv fn bare_env() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     if on_windows() { for k in ["SystemRoot", "TEMP"] { if std.sys.Env.var(k) is .Some(v) { out.push("$k=$v") } } }

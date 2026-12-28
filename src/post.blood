@@ -308,7 +308,7 @@ pub fn Crew.extract_audio(c: Crew, mut it: Item) needs { std.sys.Host } fails { 
         return
     }
     if c.o.has("no_post_overwrite") && have(new) { it.file = new; it.i.put("ext", vstr(k.0)); return }
-    c.net.say(if encoder == "copy" { "Taking out the audio ($codec)" } else { "Converting the audio to ${to.0.replace("best", "mp3")}" })
+    c.net.step(if encoder == "copy" { "Taking out the audio ($codec)" } else { "Converting the audio to ${to.0.replace("best", "mp3")}" })
     let temp = middle_ext(new, "temp")
     t.one("extractaudio", old, temp, o)?
     put_over(temp, new)?
@@ -325,7 +325,7 @@ pub fn Crew.convert_video(c: Crew, mut it: Item, spec: str, recode: bool) needs 
     let t = c.ff("converting video")?
     let old = it.file.clone()
     let new = with_ext(old, to.0, it.i.str("ext"))
-    c.net.say("${if recode { "Re-encoding" } else { "Remuxing" }} to ${to.0}")
+    c.net.step("${if recode { "Re-encoding" } else { "Remuxing" }} to ${to.0}")
     let o = copy_opts(!recode, "")
     if recode && to.0 == "avi" { o.append_move(["-c:v", "libxvid", "-vtag", "XVID"]) }
     t.one(if recode { "videoconvertor" } else { "videoremuxer" }, old, new, o)?
@@ -364,7 +364,7 @@ pub fn Crew.embed_subs(c: Crew, mut it: Item, keep: bool) needs { std.sys.Host }
         langs = "$langs ${s.0}"
     }
     if used.len() == 0 { return }
-    c.net.say("Embedding subtitles:$langs")
+    c.net.step("Embedding subtitles:$langs")
     let temp = middle_ext(it.file, "temp")
     t.run("embedsubtitle", ins, [Leg { path: temp.clone(), opts: o }])?
     put_over(temp, it.file)?
@@ -404,7 +404,7 @@ pub fn Crew.embed_meta(c: Crew, mut it: Item, fields: bool, chapters: bool, info
         o.append_move(["-attach", file_arg(info_json), "-metadata:s:$n", "mimetype=application/json", "-metadata:s:$n", "filename=info.json"])
     }
     if o.len() == 0 { return }
-    c.net.say("Adding metadata")
+    c.net.step("Adding metadata")
     let all = copy_opts(ext != "m4a", "")
     if ext == "m4a" { all.append_move(["-vn", "-acodec", "copy"]) }
     all.append_move(o)
@@ -474,7 +474,7 @@ pub fn Crew.embed_thumb(c: Crew, mut it: Item, keep: bool) needs { std.sys.Host 
     let pic = original.clone()
     let kind = std.text.ascii_lower_str(split_ext(pic).1)
     if ext != "mkv" && ext != "mka" && kind != "jpg" && kind != "jpeg" && kind != "png" { pic = picture_to(t, pic, "png")?; kind = "png" }
-    c.net.say("Embedding the thumbnail")
+    c.net.step("Embedding the thumbnail")
     let temp = middle_ext(it.file, "temp")
     let who = "embedthumbnail"
     let mime = "image/${kind.replace("jpg", "jpeg")}"
@@ -585,7 +585,7 @@ pub fn Crew.cut_out(c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops }
         if !" srt vtt ass lrc ".contains(" ${s.1.str("ext")} ") { c.net.warn("${s.1.str("ext")} subtitles can't be cut, so ${base_name(p)} no longer fits the video"); continue }
         files.push((p, true))
     }
-    c.net.say("Cutting out ${cuts.len()} part${if cuts.len() == 1 { "" } else { "s" }}")
+    c.net.step("Cutting out ${cuts.len()} part${if cuts.len() == 1 { "" } else { "s" }}")
     let done: Vec<(str, str)> = []
     for f in files {
         let from = f.0.clone()
@@ -639,7 +639,7 @@ pub fn Crew.split(c: Crew, it: Item) needs { std.sys.Host } fails { Oops } {
     let list = chapters_of(it.i)
     if list.len() == 0 { c.net.say("This video has no chapters to split by"); return }
     let t = c.ff("splitting by chapters")?
-    c.net.say("Splitting into ${list.len()} chapters")
+    c.net.step("Splitting into ${list.len()} chapters")
     let from = it.file.clone()
     let times: Vec<f64> = list.map { x => x.num("start_time") ?? 0.0 }
     if c.o.has("keyframes") && list.len() > 1 { from = t.keyframes("splitchapters", it.file, times)? }
@@ -690,7 +690,7 @@ pub fn Crew.join_all(c: Crew, files: Vec<str>, out: str) needs { std.sys.Host } 
         if kinds != "" && kinds != s { fail oops("the files use different codecs ($kinds and $s), so they can't be joined. Pick one kind with -f or --recode-video") }
         kinds = s
     }
-    c.net.say("Joining ${files.len()} files")
+    c.net.step("Joining ${files.len()} files")
     let spans: Vec<Span> = files.map { f => Span { file: f.clone() } }
     t.concat("concat", spans, out)?
     if !c.o.has("keep") { for f in files { std.sys.Fs.remove(f) catch { std.sys.IoError { .. } => () } } }

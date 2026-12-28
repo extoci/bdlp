@@ -379,6 +379,50 @@ priv fn rounded(f: Info, key: str, tail: str) -> str {
     if x == 0.0 { "" } else { "\t${fixed(x.round_ties_even(), 0)}$tail" }
 }
 
+/// A table with its head and rule toned down, for terminals.
+pub fn pretty(l: Look, t: str) -> str {
+    if !l.rich { return t.clone() }
+    let out: str = ""
+    let k: u64 = 0
+    for line in t.trim_end().split("\n") { out.push("  ${if k < 2 { l.paint(DIM, line) } else { line }}\n"); k = k + 1 }
+    out
+}
+
+/// `-F` in a terminal: what people choose by, in groups, best last. `-v` shows the whole table.
+pub fn format_list(fs: Vec<Info>, duration: f64, l: Look) -> str {
+    let out: str = ""
+    for group in ["video and audio", "video only", "audio only", "pictures"] {
+        let rows: Vec<Vec<str>> = []
+        for f in fs {
+            if (f.num("preference") ?? 0.0) < -1000.0 { continue }
+            let kind = if has_v(f) && has_a(f) { "video and audio" } else if has_v(f) { "video only" } else if has_a(f) { "audio only" } else { "pictures" }
+            if kind != group { continue }
+            let size = if f.num("filesize") is .Some(n) { human(n.to_u64()) } else if f.num("filesize_approx") is .Some(n) { "~${human(n.to_u64())}" } else if f.num("tbr") is .Some(t) && duration > 0.0 { "~${human((duration * t * 125.0).to_u64())}" } else { "" }
+            let hdr = f.str("dynamic_range")
+            let what = if group == "audio only" { rounded(f, "abr", "k").replace("\t", "") } else if group == "pictures" { resolution(f, "") } else { "${resolution(f, "")}${if f.int("fps") > 30 { " ${f.int("fps")}fps" } else { "" }}${if hdr == "" || hdr == "SDR" { "" } else { " $hdr" }}" }
+            let codecs: Vec<str> = []
+            for key in ["vcodec", "acodec"] { let x = f.str(key).split(".")[0].clone(); if x != "" && x != "none" { codecs.push(x) } }
+            let more = f.str("format_note")
+            if f.str("language") != "" { more = "[${f.str("language")}] $more" }
+            rows.push([f.str("format_id"), f.str("ext"), what, size, std.text.join(codecs, " + "), more])
+        }
+        if rows.len() == 0 { continue }
+        let w: Vec<u64> = [4, 4, 0, 0, 0, 0]
+        for r in rows { for k in 0..6 { w[k] = std.num.max(w[k], cells(r[k])) } }
+        out.push("  ${l.paint(ROSE, std.text.ascii_upper_str(group))}\n")
+        let before = 4 + w[0] + w[1] + w[2] + w[3] + w[4] + 10
+        for r in rows {
+            let gap = " ".repeat(w[3] - cells(r[3]))
+            let line = "    ${l.paint(BOLD, wide(r[0], w[0]))}  ${wide(r[1], w[1])}  ${wide(r[2], w[2])}  $gap${r[3]}  ${l.paint(MUTED, wide(r[4], w[4]))}"
+            if l.width > before + 8 && r[5] != "" { line.push("  ${l.paint(DIM, fit(r[5], l.width - before - 1))}") }
+            out.push("$line\n")
+        }
+        out.push("\n")
+    }
+    out.push("  ${l.paint(DIM, "Pick with")} ${l.paint(LINK, "-f ID")} ${l.paint(DIM, "or")} ${l.paint(LINK, "-f VIDEO+AUDIO")}${l.paint(DIM, ". -F -v shows everything.")}\n")
+    out
+}
+
 /// The `-F` table.
 pub fn format_table(fs: Vec<Info>, duration: f64) -> str {
     if fs.len() == 0 { return "" }

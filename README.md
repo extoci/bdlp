@@ -18,7 +18,7 @@ bdlp --help                                # everything else
 ```
 
 The finished file's path goes to stdout and everything else to stderr, so `mpv "$(bdlp -q URL)"`
-works. If a download stops, run the same command again and it continues.
+works. Colors and progress bars only appear in a terminal; `NO_COLOR=1` or `--color never` turns colors off. If a download stops, run the same command again and it continues.
 
 ## Installing
 
@@ -51,10 +51,10 @@ SmartScreen may warn, as the program isn't signed.
   addresses, which `--download-sections` needs; your system's package won't.
 
 YouTube scrambles its links with a script, and Blood can't run JavaScript. So bdlp carries a
-small engine made with Bun, which runs that script without access to your files, network or programs.
-bdlp unpacks it once to `~/.cache/bdlp` (79 MB). If it can't run there, bdlp uses an
-installed Bun, Deno, or Node 20 or newer, and without any of them it finds fewer formats.
-`--js-runtimes` picks one yourself.
+small engine, [QuickJS-ng](https://github.com/quickjs-ng/quickjs), which runs that script without access
+to your files, network or programs. bdlp unpacks it once to `~/.cache/bdlp` (under 1 MB). If it can't run
+there, bdlp uses an installed Bun, Deno, or Node 20 or newer, and without any of them it finds fewer
+formats. `--js-runtimes bun` always uses your Bun, which saves about half a second per video.
 
 ## Beyond YouTube
 
@@ -125,13 +125,13 @@ Options, templates, filters and format selection mean the same here, with these 
 - Words that aren't a URL are searched on YouTube.
 - Left out: plugins, self-updating, passwords and TV-provider logins, geo tricks, and posing as a
   browser's TLS stack. bdlp says so when you use one of those options.
-- Accepted without any effect: `--color`, `--compat-options`, `--netrc`, `--prefer-insecure`,
+- Accepted without any effect: `--compat-options`, `--netrc`, `--prefer-insecure`,
   `--buffer-size`, `--file-access-retries` and `--hls-split-discontinuity`.
 
 ## Building
 
-You need [Blood](https://blood-lang.org) 0.0.23, Clang 16 or newer, and
-[Bun](https://bun.com) 1.5 for the JavaScript engine.
+You need [Blood](https://blood-lang.org) 0.0.23, Clang 16 or newer, curl and unzip. `build.sh` downloads
+QuickJS and checks that it's the exact file it expects.
 
 ```sh
 blood pkg fetch
@@ -140,8 +140,7 @@ blood test
 ./smoke.sh ./bdlp   # tries it against a small server on your computer; needs Python
 ```
 
-`blood build bdlp.main --release -o bdlp` makes one without the engine, if you don't have
-Bun. Use `--dev` for a build in half a minute. Don't run `strip` on the finished file: that removes the
+`blood build bdlp.main --release -o bdlp` makes one without the engine. Use `--dev` for a build in half a minute. Don't run `strip` on the finished file: that removes the
 engine.
 
 ## Where things are
@@ -151,15 +150,20 @@ engine.
 | `main`, `options` | settings, the option table, `--help` |
 | `job` | what happens to each video and playlist, in order |
 | `tube`, `youtube`, `details`, `tabs`, `comments` | YouTube: requests, formats, descriptions, lists, comments |
-| `player`, and `js/engine.js` | running YouTube's scripts |
+| `player`, and `js/engine.c` | running YouTube's scripts |
 | `sites` | Vimeo, media links, other pages |
 | `fetch`, `live`, `net` | downloads, live streams, curl |
 | `hls`, `dash`, `mp4` | stream playlists and MP4 joining |
 | `ffmpeg`, `post`, `cuts` | everything after the download, SponsorBlock |
 | `select`, `sort`, `filter`, `template` | `-f`, `-S`, `--match-filters`, `-o` |
+| `ui` | colors, progress bars and symbols in a terminal |
 | `cookies`, `aes`, `dpapi` | browser profiles and cookie decryption |
 
 HTTP goes through curl because Blood's TLS is, in its authors' words, unaudited and not for
 production, and bdlp handles login cookies.
 
 When YouTube stops working, start with `CLIENTS` in `src/tube.blood`.
+
+## QuickJS
+
+The downloads contain QuickJS-ng, under the [MIT License](js/LICENSE-quickjs).

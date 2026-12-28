@@ -537,7 +537,7 @@ priv fn Tube.tab(mut t: Tube, given: str, music: bool) -> Found needs { std.sys.
     }
     let url = if chan { "$pre${if want != "" { "/$want" } else { "/videos" }}$rest" } else { "https://www.youtube.com$tail" }
     if music { t.net.debug("using ordinary YouTube for this YouTube Music page: $url") }
-    t.net.say("YouTube: opening ${if id != "" { id } else { url }}")
+    t.net.step("YouTube: opening ${if id != "" { id } else { url }}")
     let got = t.page_data(url)?
     let data = move got.0
     let cfg = move got.1

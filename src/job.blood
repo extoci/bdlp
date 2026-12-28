@@ -143,6 +143,7 @@ pub fn Crew.name(c: Crew, kind: str, i: Info) -> str needs { std.sys.Host } fail
 
 // Printing.
 
+/// Straight to standard output.
 pub fn put_out(s: str) needs { std.sys.Host } { std.sys.Stdio.write_out(s) ?? () }
 
 /// `title,id` as a full template.
@@ -175,7 +176,7 @@ pub fn Crew.print_for(c: Crew, when: str, i: Info) needs { std.sys.Host } fails 
     for p in c.prints {
         if p.0 != when { continue }
         let text = "${fill(print_template(p.1), all, Naming { na: c.naming().na })?}\n"
-        if p.2 == "" { put_out(text); continue }
+        if p.2 == "" { c.net.put(text); continue }
         let file = c.placed("", fill(expand_env(p.2), all, c.naming())?)
         make_room(file)?
         let w = std.sys.Fs.open(file, .Append) catch { e => fail oops("can't write $file: $e") }
@@ -255,12 +256,12 @@ priv fn Crew.show(c: Crew, i: Info) needs { std.sys.Host } fails { Oops } {
         let p = c.printable(i)?
         for kv in ["get_title=title", "get_id=id", "get_url=urls", "get_thumb=thumbnail", "get_description=description", "get_filename=filename"] {
             let k = kv.split("=")
-            if c.o.has(k[0]) && (p.has(k[1]) || (k[0] != "get_thumb" && k[0] != "get_description" && i.has("format"))) { put_out("${if p.has(k[1]) { p.str(k[1]) } else { "NA" }}\n") }
+            if c.o.has(k[0]) && (p.has(k[1]) || (k[0] != "get_thumb" && k[0] != "get_description" && i.has("format"))) { c.net.put("${if p.has(k[1]) { p.str(k[1]) } else { "NA" }}\n") }
         }
-        if c.o.has("get_duration") && p.num("duration") is .Some(d) { put_out("${span_text(d, ":")}\n") }
-        if c.o.has("get_format") && p.has("format") { put_out("${p.str("format")}\n") }
+        if c.o.has("get_duration") && p.num("duration") is .Some(d) { c.net.put("${span_text(d, ":")}\n") }
+        if c.o.has("get_format") && p.has("format") { c.net.put("${p.str("format")}\n") }
     }
-    if c.o.has("json") || c.o.has("json_print") { put_out(json_line(i)) }
+    if c.o.has("json") || c.o.has("json_print") { c.net.put(json_line(i)) }
 }
 
 // Deciding what to skip.
@@ -513,7 +514,7 @@ priv fn Crew.choose(mut c: Crew, i: Info, mut fs: Vec<Info>) -> Vec<Info> needs 
     let spec = c.wish(i, fs)?
     if spec == "-" {
         loop {
-            let a = ask_person("Which format? (Enter for the best) ")?
+            let a = ask_person(if c.net.look.rich { "\r\x1b[K${c.net.look.row("ask", "Which format? ${c.net.look.paint(MUTED, "(Enter for the best)")} ")}" } else { "Which format? (Enter for the best) " })?
             let s = if a == "" { "bv*+ba/b" } else { a }
             let got: Result<Vec<Info>, Oops> = try { pick(fs, s, c.rules())? }
             match got {
@@ -638,14 +639,14 @@ pub fn Crew.video(mut c: Crew, f: Found, extra: Info, url: str) -> Info needs { 
 
     if c.listing {
         let name = shown(i.str("title"))
-        if c.o.has("list_thumbs") { let t = thumb_table(i); if t == "" { c.net.say("$name has no thumbnails") } else { c.net.say("Thumbnails of $name"); put_out(t) } }
+        if c.o.has("list_thumbs") { let t = thumb_table(i); if t == "" { c.net.say("$name has no thumbnails") } else { c.heading("Thumbnails of", name); c.net.put(pretty(c.net.page, t)) } }
         if c.o.has("list_subs") {
             for kv in [("automatic_captions", "Automatic captions"), ("subtitles", "Subtitles")] {
                 let t = sub_table(i, kv.0)
-                if t == "" { c.net.say("$name has no ${std.text.ascii_lower_str(kv.1)}") } else { c.net.say("${kv.1} of $name"); put_out(t) }
+                if t == "" { c.net.say("$name has no ${std.text.ascii_lower_str(kv.1)}") } else { c.heading("${kv.1} of", name); c.net.put(pretty(c.net.page, t)) }
             }
         }
-        if c.o.has("list_formats") { let t = format_table(fs, long); if fs.len() > 0 { c.net.say("$name"); put_out(t) } }
+        if c.o.has("list_formats") { if fs.len() > 0 { c.heading("", name); c.net.put(if c.net.page.rich && !c.net.verbose { format_list(fs, long, c.net.page) } else { format_table(fs, long) }) } }
         if c.simulate && !c.o.has("simulate") { c.show(i)?; return i }
     }
 
@@ -799,7 +800,7 @@ priv fn Crew.save_subs(c: Crew, mut it: Item, temp: str, last: str) needs { std.
         let b = with_ext(last, ext, it.i.str("ext"))
         let there = if have(b) { b.clone() } else if have(a) { a.clone() } else { "" }
         if there != "" && c.o.get("overwrite") == "no" { c.net.say("The ${s.0} subtitles are already there"); f.put("filepath", vstr(there)); it.moves.push((there, b)); got.push((s.0.clone(), f)); continue }
-        c.net.say("Getting the ${s.0} subtitles")
+        c.net.step("Getting the ${s.0} subtitles")
         make_room(a)?
         let r: Result<u8, Oops> = try {
             if f.has("data") { write_text(a, f.str("data"))? } else {
@@ -934,7 +935,7 @@ priv fn Crew.save(mut c: Crew, mut i: Info, subs: Vec<(str, Info)>) -> bool need
         if found != "" && c.o.has("no_part") && i.int("filesize") > 0 && size_of(found) < i.int("filesize") && !i.has("requested_formats") { found = "" }
     } else { for p in [path.clone(), temp.clone()] { if have(p) { std.sys.Fs.remove(p) catch { e => fail disk(e) } } } }
     if found != "" {
-        c.net.say("Already have it (--force downloads it again)")
+        if !c.net.page.rich { c.net.say("Already have it (--force downloads it again)") } else { c.net.say("Already have it; --force downloads it again") }
         it.file = found.clone()
         it.i.put("ext", vstr(split_ext(found).1))
         // Files bdlp finished are finished. Only a leftover that still needs converting goes on.
@@ -947,7 +948,7 @@ priv fn Crew.save(mut c: Crew, mut i: Info, subs: Vec<(str, Info)>) -> bool need
             c.stage("after_move", mut it.i)?
             c.run_exec("after_move", it.i)?
             i = it.i.clone()
-            c.tell(it.file)
+            c.tell(it.file, "there")
             if full { fail halt("that was the last of --max-downloads") }
             return true
         }
@@ -972,16 +973,18 @@ priv fn Crew.save(mut c: Crew, mut i: Info, subs: Vec<(str, Info)>) -> bool need
     c.stage("after_move", mut it.i)?
     c.run_exec("after_move", it.i)?
     i = it.i.clone()
-    c.tell(it.file)
+    c.tell(it.file, "saved")
     if full { fail halt("that was the last of --max-downloads") }
     let _ = json_path
     true
 }
 
 /// The finished file's path goes to standard output, unless something else was asked for there.
-priv fn Crew.tell(c: Crew, path: str) needs { std.sys.Host } {
+priv fn Crew.tell(c: Crew, path: str, what: str) needs { std.sys.Host } {
     if c.prints.any({ p => p.2 == "" }) || c.o.has("json_one") || c.o.has("json") || c.o.has("json_print") { return }
-    put_out("$path\n")
+    if !c.net.page.rich { put_out("$path\n"); return }
+    let l = c.net.page
+    c.net.put("${l.row("ok", "$what   ${l.paint(BOLD, path)}")}\n")
 }
 /// When there's nothing to embed into, files fetched only for embedding go again.
 priv fn Crew.drop_side_files(c: Crew, mut it: Item) needs { std.sys.Host } {
@@ -1006,7 +1009,7 @@ priv fn Crew.until_ready(c: Crew, i: Info) needs { std.sys.Host } fails { Oops }
     for f in parts_of(i) { at = at.max(f.num("available_at") ?? 0.0) }
     let left = at - now_secs().to_f64()
     if left <= 0.0 || left > 3600.0 { return }
-    c.net.say("YouTube wants a ${left.to_u64()} second wait first")
+    c.net.step("YouTube wants a ${left.to_u64()} second wait first")
     wait_for(left)?
 }
 priv fn Crew.pause_before(c: Crew) needs { std.sys.Host } fails { Oops } {
@@ -1015,7 +1018,7 @@ priv fn Crew.pause_before(c: Crew) needs { std.sys.Host } fails { Oops } {
     let hi = c.o.num("sleep_max", lo)?.max(lo)
     let b = std.sys.Random.bytes(2) catch { e => fail oops("no random numbers: $e") }
     let s = lo + (hi - lo) * ((b[0].to_u64() * 256 + b[1].to_u64()).to_f64() / 65535.0)
-    c.net.say("Waiting ${fixed(s, 1)} seconds (--sleep-interval)")
+    c.net.step("Waiting ${fixed(s, 1)} seconds (--sleep-interval)")
     wait_for(s)?
 }
 /// Why the size limits rule a file out, or `""`.
@@ -1056,11 +1059,46 @@ priv fn Crew.again(mut c: Crew, i: Info) -> Info needs { std.sys.Host } fails { 
     new
 }
 
+/// `Title (3:21): 137 1080p + 140`.
+priv fn one_line(i: Info) -> str {
+    let res: Vec<str> = parts_of(i).map { f => "${f.str("format_id")}${if f.has("height") { " ${lines_of(f)}p" } else { "" }}" }
+    let long = if i.num("duration") is .Some(d) { " (${span_text(d, ":")})" } else { "" }
+    "${shown(i.str("title"))}$long: ${std.text.join(res, " + ")}"
+}
+/// What people call the resolution: the short side, also for upright videos.
+priv fn lines_of(f: Info) -> u64 { if f.has("width") { std.num.min(f.int("width"), f.int("height")) } else { f.int("height") } }
+/// The title, with who, how long and how good under it.
+priv fn Crew.title_card(c: Crew, i: Info) needs { std.sys.Host } {
+    if c.net.quiet { return }
+    let l = c.net.look
+    let facts: Vec<str> = []
+    let who = shown(if i.str("channel") != "" { i.str("channel") } else { i.str("uploader") }).replace("\n", " ")
+    if who != "" { facts.push(who) }
+    if i.on("is_live") { facts.push("live") } else if i.num("duration") is .Some(d) { facts.push(clock(d.to_u64())) }
+    for f in parts_of(i) { if f.str("vcodec") != "none" && f.has("height") { facts.push("${lines_of(f)}p${if f.int("fps") > 30 { "${f.int("fps")}" } else { "" }}${if f.str("dynamic_range") != "" && f.str("dynamic_range") != "SDR" { " ${f.str("dynamic_range")}" } else { "" }}") } }
+    if parts_of(i).all({ f => f.str("vcodec") == "none" }) { facts.push("audio only") }
+    let room = l.width.saturating_sub(3)
+    let place = if i.int("n_entries") > 1 && i.int("playlist_autonumber") > 0 { "${i.int("playlist_autonumber")}/${i.int("n_entries")}  " } else { "" }
+    let title = fit(shown(i.str("title")).replace("\n", " "), room.saturating_sub(cells(place)))
+    std.sys.Stdio.write_err_bytes("\r\x1b[K\n  ${l.paint(LINK, place)}${l.paint(BOLD, title)}\n  ${l.paint(MUTED, fit(std.text.join(facts, "  ·  "), room))}\n\n") ?? ()
+}
+/// What a table is about.
+priv fn Crew.heading(c: Crew, what: str, name: str) needs { std.sys.Host } {
+    let l = c.net.look
+    if !l.rich { c.net.say(if what == "" { name.clone() } else { "$what $name" }); return }
+    if !c.net.quiet { std.sys.Stdio.write_err_bytes("\r\x1b[K\n  ${if what == "" { "" } else { "${l.paint(MUTED, what)} " }}${l.paint(BOLD, fit(name, l.width.saturating_sub(cells(what) + 4)))}\n\n") ?? () }
+}
+/// A finished part: what it is, what's in it and its size.
+priv fn Crew.part_done(c: Crew, f: Info, label: str, path: str) needs { std.sys.Host } {
+    if !have(path) { return }
+    let codec = if label == "audio" { f.str("acodec") } else { f.str("vcodec") }
+    let kind = codec.split(".")[0].replace("avc1", "h264").replace("av01", "av1").replace("vp09", "vp9").replace("mp4a", "aac").replace("hev1", "h265").replace("hvc1", "h265")
+    c.net.did("${wide(label, 7)} ${c.net.look.paint(MUTED, "${human(size_of(path))}${if kind == "" || kind == "none" { "" } else { "  ·  $kind" }}")}")
+}
+
 /// Downloads the chosen formats and joins them.
 priv fn Crew.get_media(mut c: Crew, mut it: Item) needs { std.sys.Host } fails { Oops } {
-    let res: Vec<str> = parts_of(it.i).map { f => "${f.str("format_id")}${if f.has("height") { " ${if f.has("width") { std.num.min(f.int("width"), f.int("height")) } else { f.int("height") }}p" } else { "" }}" }
-    let long = if it.i.num("duration") is .Some(d) { " (${span_text(d, ":")})" } else { "" }
-    c.net.say("${shown(it.i.str("title"))}$long: ${std.text.join(res, " + ")}")
+    if c.net.look.rich { c.title_card(it.i) } else { c.net.say(one_line(it.i)) }
     c.net.show.info = it.i.clone()
     let left: u64 = 4
     loop {
@@ -1069,7 +1107,7 @@ priv fn Crew.get_media(mut c: Crew, mut it: Item) needs { std.sys.Host } fails {
         if r is .Err(e) {
             if !e.stale || left == 0 { fail e }
             left = left - 1
-            c.net.say("Getting fresh links")
+            c.net.step("Getting fresh links")
             wait_for(3.0)?
             it.i = c.again(it.i)?
             continue
@@ -1089,7 +1127,7 @@ priv fn Crew.get_once(mut c: Crew, mut it: Item) needs { std.sys.Host } fails { 
     }
     let gen = fs[0].str("protocol") == "http_dash_segments_generator"
     if fs.len() == 1 {
-        if gen { c.from_start(it.i, fs, [it.file.clone()])? } else { c.fetch(it.i, it.file, if it.i.str("vcodec") == "none" { "audio" } else { "video" })? }
+        if gen { c.from_start(it.i, fs, [it.file.clone()])? } else { let what = if it.i.str("vcodec") == "none" { "audio" } else { "video" }; c.fetch(it.i, it.file, what)?; c.part_done(it.i, what, it.file) }
         c.mend(mut it)?
         return
     }
@@ -1105,9 +1143,10 @@ priv fn Crew.get_once(mut c: Crew, mut it: Item) needs { std.sys.Host } fails { 
     }
     if gen { c.from_start(it.i, all, files)? }
     else if c.tool_for(fs[0].str("protocol")) == "ffmpeg" && c.tools is .Some(_) { c.with_ffmpeg(it.i, it.file)?; return }
-    else { for k in 0..all.len() { if !have(files[k]) { c.fetch(all[k], files[k], if all[k].str("vcodec") == "none" { "audio" } else { "video" })? } } }
-    c.net.say("Joining video and audio")
+    else { for k in 0..all.len() { if !have(files[k]) { let what = if all[k].str("vcodec") == "none" { "audio" } else { "video" }; c.fetch(all[k], files[k], what)?; c.part_done(all[k], what, files[k]) } } }
+    c.net.step("Joining video and audio")
     c.join(it.i, all, files, it.file)?
+    c.net.did("joined")
     for p in files { c.done_with(mut it, p) }
 }
 
@@ -1239,7 +1278,7 @@ pub fn Crew.typed_url(c: Crew, given: str) -> str needs { std.sys.Host } fails {
     if how == "error" { fail oops("\"$u\" isn't a web address. To search, write \"ytsearch:$u\"") }
     if how == "" || how == "auto" || how == "auto_warning" || how == "fixup_error" { how = "ytsearch" }
     if !how.starts_with("ytsearch") { fail oops("--default-search takes ytsearch, ytsearchdate, ytsearch5 and so on, not \"$how\"") }
-    c.net.say("Searching YouTube for \"$u\"")
+    c.net.step("Searching YouTube for \"$u\"")
     "${if how.ends_with(":") { cut(how, 0, how.len() - 1) } else { how }}:$u"
 }
 
@@ -1376,7 +1415,7 @@ priv fn Crew.playlist(mut c: Crew, mut f: Found, extra: Info, url: str) -> Optio
         let seen = e.clone()
         seen.fill(x)
         if c.unwanted(seen, true)? is .Some(why) { c.net.say("Skipping: $why"); continue }
-        if entries.len() > 1 { c.net.say("${if lazy { "Entry $k" } else { "[$k/${entries.len()}]" }} ${shown(e.str("title"))}") }
+        if entries.len() > 1 { c.net.step("${if lazy { "Entry $k" } else { "[$k/${entries.len()}]" }} ${shown(e.str("title"))}") }
         let ran: Result<Option<Info>, Oops> = try {
             if c.o.has("flat") && !e.on("_open") && e.str("_type").starts_with("url") {
                 let flat = e.clone()
@@ -1420,7 +1459,7 @@ priv fn Crew.playlist(mut c: Crew, mut f: Found, extra: Info, url: str) -> Optio
         w.put("ext", vstr(ext))
         let out = c.name("pl_video", w)?
         c.join_all(files, out)?
-        c.tell(out)
+        c.tell(out, "saved")
     }
     c.run_exec("playlist", p)?
     .Some(p)
@@ -1429,6 +1468,6 @@ priv fn Crew.playlist(mut c: Crew, mut f: Found, extra: Info, url: str) -> Optio
 /// Reports a failure and counts it. With --abort-on-error, it ends the run.
 pub fn Crew.trouble(mut c: Crew, e: Oops) needs { std.sys.Host } fails { Oops } {
     c.failed = c.failed + 1
-    std.sys.Stdio.eprintln("error: ${e.msg}")
+    c.net.look.tell("error", e.msg)
     if c.o.get("errors") == "none" { fail Oops { msg: "stopping there, because of --abort-on-error", stop: true } }
 }
