@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds ./bdlp (bdlp.exe on Windows) with a JavaScript engine inside. Needs Blood, Clang, curl and
-# unzip. On Windows, run it in Git Bash.
+# unzip. On Windows, run it in Git Bash, which needs no unzip.
 set -eu
 cd "$(dirname "$0")"
 quickjs=0.19.0
@@ -21,7 +21,9 @@ blood build bdlp.main --release -o "build/bdlp$exe" &
 
 curl -fsSL --retry 5 -o build/quickjs.zip "https://github.com/quickjs-ng/quickjs/releases/download/v$quickjs/quickjs-amalgam.zip"
 [ "$(sha build/quickjs.zip)" = "$quickjs_sha" ] || { echo "QuickJS isn't the file it should be" >&2; exit 1; }
-unzip -qo build/quickjs.zip -d build/quickjs
+mkdir -p build/quickjs
+# Git Bash has no unzip, but Windows' tar opens zip files.
+if [ -n "$exe" ]; then "$SYSTEMROOT/System32/tar.exe" -xf build/quickjs.zip -C build/quickjs; else unzip -qo build/quickjs.zip -d build/quickjs; fi
 # The license as C text.
 sed 's/\r$//; s/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/\\n"/' js/LICENSE-quickjs > build/quickjs/license.h
 # shellcheck disable=SC2086
