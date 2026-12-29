@@ -123,6 +123,8 @@ priv const TABLE: str = r"# Common
 --no-cache-dir|is no|cache||Don't keep them
 --rm-cache-dir|on|rm_cache||Delete them
 # Subtitles
+--transcript|on|transcript||Print the YouTube transcript without downloading the video
+--timestamps|on|timestamps||Show the start time of each transcript line
 --write-subs --write-srt|on|subs||Save subtitles
 --no-write-subs --no-write-srt|off|subs||
 --write-auto-subs --write-automatic-subs|on|auto_subs||Save automatic captions and translations
@@ -531,6 +533,14 @@ pub fn load_options(args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Env, 
         all.append_cloned(args)
         o = Options.new()
         o.read(all, 0)?
+    }
+    if o.has("timestamps") && !o.has("transcript") { fail oops("--timestamps needs --transcript") }
+    if o.has("transcript") {
+        if o.has("json") || o.has("json_one") { fail oops("Use --transcript separately from JSON output") }
+        o.set("subs", "1")
+        o.set("auto_subs", "1")
+        o.set("sub_format", "json3")
+        o.set("simulate", "1")
     }
     if cli.has("no_config") { return o }
     // The answer to an earlier "Remember the choice?".

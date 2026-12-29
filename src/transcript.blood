@@ -1,0 +1,64 @@
+/// YouTube JSON3 stores new words separately from the rolling caption window.
+namespace bdlp
+
+priv fn cue_text(event: std.json.Value) -> str {
+    let raw = ""
+    for seg in all_at(event, "segs.*") { raw.push(jstr(seg, "utf8")) }
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let space = false
+    for k in 0..bytes.len() {
+        let b = bytes[k]
+        if b <= 32 || b == 127 { space = true; continue }
+        if space && out.len() > 0 { out.push_byte(32) }
+        space = false
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn transcript_text(data: std.json.Value, times: bool) -> str {
+    let out = ""
+    let previous = ""
+    let end: u64 = 0
+    let paragraph: u64 = 0
+    for event in all_at(data, "events.*") {
+        let line = cue_text(event)
+        if line == "" { continue }
+        let start = jnum(event, "tStartMs")
+        let until = start.saturating_add(jnum(event, "dDurationMs"))
+        if line == previous && start < end { if until > end { end = until }; continue }
+        if times {
+            out.push("[${clock(start / 1000)}] $line\n")
+        } else {
+            if previous != "" {
+                if start >= end.saturating_add(2000) || (paragraph >= 360 && (previous.ends_with(".") || previous.ends_with("?") || previous.ends_with("!"))) {
+                    out.push("\n\n")
+                    paragraph = 0
+                } else { out.push(" ") }
+            }
+            out.push(line)
+            paragraph = paragraph + line.len()
+        }
+        previous = line
+        end = until
+    }
+    if !times && out != "" { out.push("\n") }
+    out
+}
+
+pub fn Crew.transcript(c: Crew, i: Info, subs: Vec<(str, Info)>) needs { std.sys.Host } fails { Oops } {
+    if subs.len() == 0 { fail oops("No matching captions. Use --list-subs to see the available languages.") }
+    if subs.len() > 1 { fail oops("Choose one transcript language with --sub-langs, for example --sub-langs en") }
+    let f = subs[0].1
+    if f.str("ext") != "json3" { fail oops("This track has no YouTube JSON3 captions") }
+    let raw = f.str("data")
+    if !f.has("data") {
+        let hs = headers_of(if f.has("http_headers") { f } else { i })
+        raw = c.net.get(f.str("url"), hs.view_of())?.text()
+    }
+    let data = std.json.Value.parse(raw) catch { _ => fail oops("YouTube did not return valid captions for ${subs[0].0}") }
+    let text = transcript_text(data, c.o.has("timestamps"))
+    if text == "" { fail oops("The ${subs[0].0} caption track is empty") }
+    c.net.put(text)
+}

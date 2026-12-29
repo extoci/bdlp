@@ -1,7 +1,7 @@
 /// bdlp: download video and audio from YouTube.
 namespace bdlp
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 
 /// What `--color [STREAM:]WHEN` says about a stream.
 priv fn color_for(o: Options, stream: str) -> str {

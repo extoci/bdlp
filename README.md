@@ -20,6 +20,19 @@ bdlp --help                                # everything else
 The finished file's path goes to stdout and everything else to stderr, so `mpv "$(bdlp -q URL)"`
 works. Colors and progress bars only appear in a terminal; `NO_COLOR=1` or `--color never` turns colors off. If a download stops, run the same command again and it continues.
 
+## Transcripts
+
+```sh
+bdlp --transcript URL > transcript.txt
+bdlp --transcript --timestamps URL
+bdlp --transcript --sub-langs ja URL
+```
+
+Only the transcript goes to stdout. bdlp uses YouTube captions and downloads no video or audio.
+It prefers English and uses the creator's captions before automatic captions for the same language.
+Use `--list-subs` to find a language code. Select one language per run.
+If no captions match, bdlp prints an error to stderr and exits with a nonzero status.
+
 ## Installing
 
 It's one program. On Linux (x86-64, Ubuntu 22.04 or newer) and macOS (Apple Silicon), put it anywhere on

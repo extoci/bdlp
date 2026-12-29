@@ -319,7 +319,7 @@ pub fn Tube.video(mut t: Tube, url: str, id: str) -> Found needs { std.sys.Host 
     let live = s.live()
     let got = t.formats(s, live, duration)?
     let fs = move got.0
-    let auto = move got.1
+    let auto = if t.opts.has("transcript") { Info.new() } else { move got.1 }
     if live == "post_live" { t.net.say("$id has just ended and YouTube is still processing it; more formats may come later") }
     if fs.len() == 0 {
         let why = t.why_not(s)

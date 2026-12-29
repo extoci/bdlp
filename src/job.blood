@@ -417,7 +417,7 @@ priv fn Crew.choose_subs(c: Crew, i: Info) -> Vec<(str, Info)> needs { std.sys.H
     for key in ["subtitles", "automatic_captions"] {
         if (key == "subtitles" && !own) || (key != "subtitles" && !c.o.has("auto_subs")) { continue }
         if i.get(key) is .Some(.Object { keys, values }) {
-            for k in 0..keys.len() { if !langs.contains(keys[k]) { langs.push(keys[k].clone()); sets.push(values[k].clone()) } }
+            for k in 0..keys.len() { if !(c.o.has("transcript") && keys[k] == "live_chat") && !langs.contains(keys[k]) { langs.push(keys[k].clone()); sets.push(values[k].clone()) } }
         }
         if key == "subtitles" { mine = langs.len() }
     }
@@ -590,6 +590,11 @@ pub fn Crew.video(mut c: Crew, f: Found, extra: Info, url: str) -> Info needs { 
     i.put("fulltitle", vstr(i.str("title")))
     let subs = c.choose_subs(i)?
     i.put("requested_subtitles", if subs.len() > 0 { subs_value(subs) } else { .Null })
+    if c.o.has("transcript") {
+        if c.unwanted(i, true)? is .Some(why) { c.net.say("Skipping: $why"); i.put("__skipped", vbool(true)); return i }
+        c.transcript(i, subs)?
+        return i
+    }
 
     let fs: Vec<Info> = formats_of(i).filter({ x => x.str("url") != "" || x.has("fragments") }).map { x => x.clone() }
     if fs.len() == 0 && !i.has("formats") && i.str("url") != "" { fs = [i.clone()] }

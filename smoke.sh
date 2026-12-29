@@ -47,6 +47,27 @@ file=$(ls "new folder")
 "$py" -c 'import sys; sys.exit(open(sys.argv[1], "rb").read() != bytes(range(256)) * 4096)' "new folder/$file"
 grep -q 'ran .*new folder.* & 100% clip' out
 
+# Prefer manual captions and preserve repeated speech after a pause.
+"$py" - <<'PY'
+import json
+events = [
+    dict(tStartMs=1000, dDurationMs=2000, segs=[dict(utf8="Hello"), dict(utf8=" world.")]),
+    dict(tStartMs=1500, dDurationMs=1500, segs=[dict(utf8="Hello\nworld.")]),
+    dict(tStartMs=62000, segs=[dict(utf8="Hello world.")]),
+]
+def track(cues):
+    return [dict(ext="json3", data=json.dumps(dict(events=cues)))]
+with open("talk.json", "w") as f:
+    json.dump(dict(id="talk", title="Talk", formats=[], subtitles=dict(en=track(events)),
+                   automatic_captions=dict(en=track([]), de=track([dict(segs=[dict(utf8="Hallo")])]))), f)
+PY
+transcript() { "$bdlp" --ignore-config --load-info-json talk.json --transcript "$@" > text && tr -d '\r' < text; }
+[ "$(transcript)" = "$(printf 'Hello world.\n\nHello world.')" ]
+[ "$(transcript --timestamps)" = "$(printf '[0:01] Hello world.\n[1:02] Hello world.')" ]
+[ "$(transcript --sub-langs de)" = "Hallo" ]
+if transcript --sub-langs fr; then exit 1; fi
+[ ! -s text ]
+
 # The same cookie from a made-up Helium profile. macOS keeps the key in Keychain, so not there.
 case "$(uname -s)" in
 MINGW* | MSYS*)
