@@ -1,9 +1,11 @@
+# To release: change the version in package.blood and src/main.blood, and merge it into main. Once every
+# system has passed, that same run publishes the files it tested, tags the commit, and updates the
+# previous release to the new one on every system. A version that is already out isn't touched.
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -12,7 +14,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A run on main may be publishing.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   BLOOD: 0.0.23
@@ -36,6 +39,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check that both versions match
+        run: |
+          grep -qF "VERSION: str = $(sed -n 's/^ *version: //p' package.blood | tr -d '\r')" src/main.blood
 
       - name: Install Clang
         if: runner.os == 'Linux'
@@ -73,31 +80,79 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+      previous: ${{ steps.publish.outputs.previous }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: built
-      - name: Check that the tag is the program's version
+      - name: Publish, if this version is new
+        id: publish
         run: |
-          chmod +x built/bdlp-linux-x64/bdlp
-          test "v$(built/bdlp-linux-x64/bdlp --version)" = "$TAG"
-      - name: Publish
-        run: |
+          chmod +x built/bdlp-linux-x64/bdlp built/bdlp-macos-arm64/bdlp
+          version=$(built/bdlp-linux-x64/bdlp --version)
+          previous=$(gh release view --json tagName --jq '.tagName | ltrimstr("v")')
+          if [ "$(printf '%s\n' "$previous" "$version" | sort -V | tail -n 1)" = "$previous" ]; then
+            echo "$version isn't newer than $previous, which is out already"
+            exit 0
+          fi
           mkdir out
           for name in linux-x64 macos-arm64; do
-            chmod +x "built/bdlp-$name/bdlp"
             tar -czf "out/bdlp-$name.tar.gz" -C "built/bdlp-$name" bdlp
           done
           mv built/bdlp-windows-x64/bdlp.exe out/bdlp.exe
           (cd out && sha256sum -- * > SHA256SUMS)
-          gh release create "$TAG" out/* --verify-tag --title "bdlp ${TAG#v}" \
-            --notes "[How to install](https://github.com/$GH_REPO#installing)"
+          # It stays a draft until every file is there.
+          gh release create "v$version" out/* --target "$GITHUB_SHA" --title "bdlp $version" --generate-notes \
+            --notes "[How to install](https://github.com/$GH_REPO#installing). If you have bdlp 0.6.0 or newer: \`bdlp -U\`"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+
+  # What people do next, with the real release: update the previous one, or download this one.
+  published:
+    if: needs.release.outputs.version != ''
+    needs: release
+    name: published-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-22.04, file: bdlp-linux-x64.tar.gz }
+          - { name: macos-arm64, os: macos-15, file: bdlp-macos-arm64.tar.gz }
+          - { name: windows-x64, os: windows-2025, file: bdlp.exe }
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      PREVIOUS: ${{ needs.release.outputs.previous }}
+      FILE: ${{ matrix.file }}
+    steps:
+      - name: Update or install
+        run: |
+          get() {
+            curl -fsSLO --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/$1/$FILE"
+            case "$FILE" in *.tar.gz) tar -xzf "$FILE" ;; esac
+          }
+          get "download/v$PREVIOUS"
+          # 0.5.0 and older can't update themselves.
+          if ./bdlp --help | grep -q -- --update; then next() { ./bdlp -U; }; else next() { get latest/download; }; fi
+          # GitHub can go on calling the previous release the latest for some minutes.
+          for _ in $(seq 20); do
+            next || true
+            [ "$(./bdlp --version | tr -d '\r')" != "$VERSION" ] || exit 0
+            sleep 30
+          done
+          echo "Still not at $VERSION" >&2
+          exit 1

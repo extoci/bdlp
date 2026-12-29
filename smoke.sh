@@ -12,6 +12,20 @@ cat > server.py << 'PY'
 import http.server
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.startswith("/releases/"):
+            if self.path == "/releases/latest":
+                self.send_response(302)
+                self.send_header("Location", "/releases/tag/v" + open("newest").read().strip())
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            name = "release/" + self.path.split("/")[-1]
+            body = open(name, "rb").read() if "/download/" in self.path else b"a release"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         page = self.path == "/page"
         ok = self.headers.get("Cookie") == "a=b" and (page or self.path == "/clip.mp4")
         body = b'<title>clip</title><video src="/clip.mp4"></video>' if page else bytes(range(256)) * 4096
@@ -67,6 +81,44 @@ transcript() { "$bdlp" --ignore-config --load-info-json talk.json --transcript "
 [ "$(transcript --sub-langs de)" = "Hallo" ]
 if transcript --sub-langs fr; then exit 1; fi
 [ ! -s text ]
+
+# Updates a copy of bdlp from releases on this computer. The new version only knows how to say 9.9.9.
+mkdir installed release
+case "$(uname -s)" in
+MINGW* | MSYS*)
+    asset=bdlp.exe mine=installed/bdlp.exe
+    echo 'int puts(const char *); int main(void) { return puts("9.9.9") < 0; }' > new.c
+    "${BLOOD_CC:-clang}" new.c -o release/bdlp.exe
+    ;;
+*)
+    case "$(uname -s)" in Darwin) asset=bdlp-macos-arm64.tar.gz ;; *) asset=bdlp-linux-x64.tar.gz ;; esac
+    mine=installed/bdlp
+    printf '#!/bin/sh\necho 9.9.9\n' > bdlp
+    chmod +x bdlp
+    tar -czf "release/$asset" bdlp
+    rm bdlp
+    ;;
+esac
+cp "$bdlp" "$mine"
+update() { BDLP_RELEASES="http://127.0.0.1:$(cat port)/releases" "$mine" --ignore-config --retries 1 -U; }
+version() { "$mine" --version | tr -d '\r'; }
+was=$(version)
+echo "$was" > newest
+update
+[ "$(version)" = "$was" ]
+echo 9.9.9 > newest
+# A wrong checksum, then a release that isn't what it says, change nothing.
+printf '%064d  %s\n' 0 "$asset" > release/SHA256SUMS
+if update; then exit 1; fi
+sum() { if command -v sha256sum > /dev/null; then sha256sum -- "$1"; else shasum -a 256 -- "$1"; fi; }
+(cd release && sum "$asset" > ../sums && mv ../sums SHA256SUMS)
+echo 9.9.8 > newest
+if update; then exit 1; fi
+[ "$(version)" = "$was" ]
+echo 9.9.9 > newest
+update
+[ "$(version)" = 9.9.9 ]
+[ -z "$(ls -A installed | grep update || true)" ]
 
 # The same cookie from a made-up Helium profile. macOS keeps the key in Keychain, so not there.
 case "$(uname -s)" in

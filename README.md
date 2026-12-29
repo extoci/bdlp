@@ -56,6 +56,10 @@ SmartScreen may warn, as the program isn't signed.
 
 [All releases](https://github.com/extoci/bdlp/releases)
 
+`bdlp -U` replaces bdlp with the newest release. It checks the download's checksum and that it runs before it
+touches the old one. bdlp never looks for updates by itself. Versions before 0.6.0 need one last download by
+hand.
+
 ## What you need
 
 - **curl** 7.75 or newer, for every request. macOS and Windows come with it.
@@ -136,7 +140,7 @@ Options, templates, filters and format selection mean the same here, with these 
 
 - `-a` is audio only and `-r` is the height. For URLs from a file use `-B`; for speed, `--limit-rate`.
 - Words that aren't a URL are searched on YouTube.
-- Left out: plugins, self-updating, passwords and TV-provider logins, geo tricks, and posing as a
+- Left out: plugins, passwords and TV-provider logins, geo tricks, and posing as a
   browser's TLS stack. bdlp says so when you use one of those options.
 - Accepted without any effect: `--compat-options`, `--netrc`, `--prefer-insecure`,
   `--buffer-size`, `--file-access-retries` and `--hls-split-discontinuity`.
@@ -156,6 +160,11 @@ blood test
 `blood build bdlp.main --release -o bdlp` makes one without the engine. Use `--dev` for a build in half a minute. Don't run `strip` on the finished file: that removes the
 engine.
 
+## Releasing
+
+Change the version in `package.blood` and `src/main.blood` and merge that into `main`. When the tests have passed
+on every system, the same run publishes the files it tested, makes the tag, and tries the update on every system.
+
 ## Where things are
 
 | File in `src/` | |
@@ -169,6 +178,7 @@ engine.
 | `hls`, `dash`, `mp4` | stream playlists and MP4 joining |
 | `ffmpeg`, `post`, `cuts` | everything after the download, SponsorBlock |
 | `select`, `sort`, `filter`, `template` | `-f`, `-S`, `--match-filters`, `-o` |
+| `update` | `-U` |
 | `ui` | colors, progress bars and symbols in a terminal |
 | `cookies`, `aes`, `dpapi` | browser profiles and cookie decryption |
 

@@ -1,0 +1,107 @@
+/// `-U`: swaps this program for the newest release.
+///
+/// Nothing is replaced until the new program has the published checksum and has run here once.
+/// The checksum comes from the same place as the program, so it catches broken downloads. Whether
+/// the release is genuine rests on HTTPS and on who can publish in the repository.
+namespace bdlp
+
+priv const RELEASES: str = "https://github.com/extoci/bdlp/releases"
+
+/// `0.12.3` as numbers, or `None` for anything else.
+pub fn version_of(s: str) -> Option<(u64, u64, u64)> {
+    let p = s.split(".")
+    if p.len() != 3 { return .None }
+    let .Some(a) = digits(p[0]) else { return .None }
+    let .Some(b) = digits(p[1]) else { return .None }
+    let .Some(c) = digits(p[2]) else { return .None }
+    .Some((a, b, c))
+}
+pub fn newer(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool { if a.0 != b.0 { a.0 > b.0 } else if a.1 != b.1 { a.1 > b.1 } else { a.2 > b.2 } }
+
+/// The checksum of `file` in what `sha256sum` printed, or `""`.
+pub fn sum_for(sums: str, file: str) -> str {
+    for line in sums.split("\n") {
+        let l = line.trim()
+        // Two spaces, or a space and a star for binary files.
+        if l.len() > 66 && (cut(l, 64, l.len()) == "  $file" || cut(l, 64, l.len()) == " *$file") { return std.text.ascii_lower_str(cut(l, 0, 64)) }
+    }
+    ""
+}
+
+/// This program's file, behind any links to it.
+priv fn own_file() -> str needs { std.sys.Host } fails { Oops } {
+    let me = slashed(std.sys.Process.self_path() catch { e => fail oops("can't tell where bdlp is installed: $e") })
+    for _ in 0..20 {
+        let to = std.sys.Fs.read_link(me) catch { std.sys.IoError { .. } => return me }
+        let at = slashed(to)
+        me = if is_absolute(at) { at } else { "${dir_name(me)}/$at" }
+    }
+    fail oops("$me is a link that leads nowhere")
+}
+
+/// What the running program was called before an update on Windows, which can't delete it then.
+priv fn old_name(me: str) -> str { "$me.old" }
+
+/// Removes what an update on Windows left behind.
+pub fn clear_old() needs { std.sys.Host } {
+    if !on_windows() { return }
+    let me = slashed(std.sys.Process.self_path() catch { std.sys.IoError { .. } => return })
+    std.sys.Fs.remove(old_name(me)) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn update(given: Net) needs { std.sys.Host } fails { Oops } {
+    let n = given.clone()
+    // GitHub gets no logins or extra headers, and a program is never fetched without checking who sent it.
+    n.jar = ""
+    n.headers = []
+    n.conf = n.conf.replace("insecure\n", "")
+    let from = std.sys.Env.var_non_empty("BDLP_RELEASES") ?? RELEASES
+    n.step("Looking for a newer bdlp")
+    // GitHub sends this on to the newest release, whose address ends with its version.
+    let page = n.get("$from/latest", [])?
+    let version = rx_first("/tag/v([0-9]+\\.[0-9]+\\.[0-9]+)/?$", bare(page.url))
+    let .Some(new) = version_of(version) else { fail oops("GitHub didn't say what the newest bdlp is. Try again later") }
+    let .Some(now) = version_of(VERSION) else { fail oops("this bdlp has no proper version: $VERSION") }
+    if !newer(new, now) { if n.look.rich { n.did("bdlp $VERSION is the newest") } else { n.say("bdlp $VERSION is the newest") }; return }
+
+    let asset = match std.os.target() { .Windows => "bdlp.exe", .MacOs => "bdlp-macos-arm64.tar.gz", _ => "bdlp-linux-x64.tar.gz" }
+    let me = own_file()?
+    // In the same folder, so that the swap is a single rename.
+    let dir = "${dir_name(me)}/.bdlp-update-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(dir, 448) catch { e => fail oops("can't write to ${dir_name(me)}, where bdlp is installed: $e") }
+    let r: Result<(), Oops> = try { swap(n, from, version, asset, me, dir)? }
+    std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => () }
+    r?
+    let msg = "Updated bdlp from $VERSION to $version"
+    if n.look.rich { n.did(msg) } else { n.say(msg) }
+}
+
+priv fn swap(n: Net, from: str, version: str, asset: str, me: str, dir: str) needs { std.sys.Host } fails { Oops } {
+    let base = "$from/download/v$version"
+    let sums = n.get("$base/SHA256SUMS", [])?.text()
+    let want = sum_for(sums, asset)
+    if want == "" { fail oops("bdlp $version has no $asset") }
+    let file = "$dir/$asset"
+    n.download([Job { url: "$base/$asset", path: file.clone() }], [], "bdlp")?
+    let data = std.sys.Fs.read(file) catch { e => fail oops("can't read $file: $e") }
+    if std.text.to_hex(std.crypto.sha256(data.view_of()).to_vec()) != want { fail oops("the downloaded bdlp doesn't match its checksum, so nothing was changed. Try again later") }
+
+    let new = file.clone()
+    if asset.ends_with(".tar.gz") {
+        let _ = run_quiet("tar", ["-xzf", file.clone(), "-C", dir.clone(), "bdlp"], .None)
+        new = "$dir/bdlp"
+    }
+    let said = run_quiet(new, ["--ignore-config", "--version"], .None)
+    if !(said is .Some(s) && s.0 == 0 && s.1.trim() == version) { fail oops("bdlp $version doesn't run on this computer, so nothing was changed") }
+
+    if on_windows() {
+        // A running program can't be replaced there, but it can be renamed.
+        let old = old_name(me)
+        std.sys.Fs.remove(old) catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.rename(me, old) catch { e => fail oops("can't replace $me: $e") }
+        std.sys.Fs.rename(new, me) catch { e => {
+            std.sys.Fs.rename(old, me) catch { again => fail oops("can't put the new bdlp in place: $e. The old one is now $old: $again") }
+            fail oops("can't replace $me: $e")
+        } }
+    } else { std.sys.Fs.rename(new, me) catch { e => fail oops("can't replace $me: $e") } }
+}

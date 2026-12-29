@@ -15,7 +15,7 @@ priv fn bare_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-priv fn run_quiet(path: str, args: [str], env: Option<Vec<str>>) -> Option<(u64, str, str)> needs { std.sys.Host } {
+pub fn run_quiet(path: str, args: [str], env: Option<Vec<str>>) -> Option<(u64, str, str)> needs { std.sys.Host } {
     let cmd = std.sys.command(path)
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.env = env.clone()
