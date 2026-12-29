@@ -123,7 +123,7 @@ jobs:
     needs: release
     name: published-${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -147,5 +147,12 @@ jobs:
           }
           get "download/v$PREVIOUS"
           # 0.5.0 and older can't update themselves.
-          if ./bdlp --help | grep -q -- --update; then ./bdlp -U; else get latest/download; fi
-          test "$(./bdlp --version | tr -d '\r')" = "$VERSION"
+          if ./bdlp --help | grep -q -- --update; then next() { ./bdlp -U; }; else next() { get latest/download; }; fi
+          # GitHub can go on calling the previous release the latest for some minutes.
+          for _ in $(seq 20); do
+            next || true
+            [ "$(./bdlp --version | tr -d '\r')" != "$VERSION" ] || exit 0
+            sleep 30
+          done
+          echo "Still not at $VERSION" >&2
+          exit 1
