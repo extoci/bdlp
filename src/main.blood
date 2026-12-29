@@ -1,7 +1,7 @@
 /// bdlp: download video and audio from YouTube.
 namespace bdlp
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 
 /// What `--color [STREAM:]WHEN` says about a stream.
 priv fn color_for(o: Options, stream: str) -> str {
@@ -194,6 +194,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, WinCrypt, WinConsole, std.Unsafe } {
         let was = console_open()
         defer console_close(was)
+        clear_old()
         let o = load_options(std.os.args()) catch { Oops { msg, .. } => { Look.of(2, "").tell("error", msg); return 2 } }
         if o.has("help") { put_out(help_text(Look.of(1, color_for(o, "stdout")))); return 0 }
         if o.has("version") { put_out("$VERSION\n"); return 0 }
@@ -202,7 +203,11 @@ pub fn main() -> u8 {
         let code: Result<u8, Oops> = try {
             set_up(mut n, o)?
             if o.has("rm_cache") { let dir = cache_dir(o); if dir != "" && have(dir) { n.say("Deleting $dir"); std.sys.Fs.remove_tree(dir) catch { e => fail oops("can't delete $dir: $e") } } }
-            go(n, o)?
+            if o.has("update") {
+                if o.urls.len() > 0 { fail oops("-U only updates bdlp. Leave out the links, or -U") }
+                update(n)?
+                0
+            } else { go(n, o)? }
         }
         n.close()
         match code {

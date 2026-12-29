@@ -263,6 +263,8 @@ priv const TABLE: str = r"# Common
 --hls-split-discontinuity|on|hls_split||
 --no-hls-split-discontinuity|off|hls_split||
 # General
+-U --update|on|update||Replace bdlp with its newest release
+--no-update|off|update||
 -i --ignore-errors|is all|errors||Go on after failures, and count failed conversions as success
 --no-abort-on-error|is downloads|errors||
 --abort-on-error --no-ignore-errors|is none|errors||Stop at the first failure
@@ -275,7 +277,7 @@ priv const TABLE: str = r"# Common
 "
 
 /// Options of other programs that bdlp leaves out, and why.
-priv const LEFT_OUT: str = r"-U --update --no-update --update-to|bdlp doesn't update itself; build a newer one
+priv const LEFT_OUT: str = r"--update-to|-U always takes the newest release. Older ones are at https://github.com/extoci/bdlp/releases
 -u --username -p --password -2 --twofactor --video-password --netrc-location --netrc-cmd|YouTube doesn't take passwords from programs. Log in with your browser and use -b
 --ap-mso --ap-username --ap-password --ap-list-mso|there are no TV-provider logins on YouTube
 --plugin-dirs --no-plugin-dirs --use-postprocessor --remote-components --no-remote-components|bdlp has no plugins
